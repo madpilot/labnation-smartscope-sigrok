@@ -20,7 +20,6 @@ driver — until now.
 | `src/hardware/labnation-smartscope/README` | Driver-specific usage notes and gotchas |
 | `src/hardware/labnation-smartscope/Makefile.am.patch` | Lines to add to libsigrok's `Makefile.am` |
 | `src/hardware/labnation-smartscope/configure.ac.patch` | Line to add to libsigrok's `configure.ac` |
-| `src/hardware/labnation-smartscope/drivers.c.patch` | Lines to add to libsigrok's `src/drivers.c` |
 | `PROTOCOL.md` | Reverse-engineered USB protocol reference |
 | `PLAN.md` | Phase-by-phase implementation plan |
 | `HANDOVER.md` | Session handover document (research artefacts) |
