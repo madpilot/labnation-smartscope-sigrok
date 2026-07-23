@@ -3,4 +3,13 @@
 # Add this line in the SR_DRIVER() block, keeping alphabetical order
 # (after "kingst-la2016", before "lascar-el-usb"):
 #
-# SR_DRIVER([LabNation SmartScope], [labnation-smartscope], [sr_labnation_smartscope_driver_info])
+# SR_DRIVER([LabNation SmartScope], [labnation-smartscope], [libusb])
+#
+# The third argument is the dependency token checked by sr_check_driver_deps.
+# "libusb" is added to sr_deps_avail when libusb-1.0 is found at configure
+# time, so this correctly gates the driver on libusb being present.
+#
+# NOTE: do NOT use the driver symbol name (sr_labnation_smartscope_driver_info)
+# here — that was the format used by an older version of this macro and will
+# cause: "error: driver labnation-smartscope is enabled, but these deps are
+# missing: sr_labnation_smartscope_driver_info"
