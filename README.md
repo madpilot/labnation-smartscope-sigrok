@@ -108,14 +108,6 @@ src_libdrivers_la_SOURCES += \
 endif
 ```
 
-> **Important:** the target must be `src_libdrivers_la_SOURCES`, not
-> `libsigrok_la_SOURCES`. Using the wrong target compiles the files but
-> does not link the driver, causing `--scan` to report
-> `Driver labnation-smartscope not found.`
-
-The `src/drivers.c` change is **not required** — the driver uses
-`SR_REGISTER_DEV_DRIVER()` which self-registers via a linker section.
-
 ### 3. Install FPGA firmware
 
 The FPGA bitstream files are taken from the
