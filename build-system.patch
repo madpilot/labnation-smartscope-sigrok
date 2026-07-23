@@ -1,0 +1,29 @@
+diff --git a/Makefile.am b/Makefile.am
+index 3b68142..0165e9a 100644
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -514,6 +514,12 @@ src_libdrivers_la_SOURCES += \
+ 	src/hardware/kingst-la2016/protocol.c \
+ 	src/hardware/kingst-la2016/api.c
+ endif
++if HW_LABNATION_SMARTSCOPE
++src_libdrivers_la_SOURCES += \
++	src/hardware/labnation-smartscope/protocol.h \
++	src/hardware/labnation-smartscope/protocol.c \
++	src/hardware/labnation-smartscope/api.c
++endif
+ if HW_KORAD_KAXXXXP
+ src_libdrivers_la_SOURCES += \
+ 	src/hardware/korad-kaxxxxp/protocol.h \
+diff --git a/configure.ac b/configure.ac
+index 024dd4d..fe63a3b 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -354,6 +354,7 @@ SR_DRIVER([JUNTEK JDS6600], [juntek-jds6600], [serial_comm])
+ SR_DRIVER([Kecheng KC-330B], [kecheng-kc-330b], [libusb])
+ SR_DRIVER([KERN scale], [kern-scale], [serial_comm])
+ SR_DRIVER([Kingst LA2016], [kingst-la2016], [libusb])
++SR_DRIVER([LabNation SmartScope], [labnation-smartscope], [libusb])
+ SR_DRIVER([Korad KAxxxxP], [korad-kaxxxxp], [serial_comm])
+ SR_DRIVER([Lascar EL-USB], [lascar-el-usb], [libusb])
+ SR_DRIVER([LeCroy LogicStudio], [lecroy-logicstudio], [libusb])

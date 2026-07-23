@@ -1,0 +1,3 @@
+# FPGA bitstream blobs — obtain from the LabNation DeviceInterface repo
+# (see README.md Installation section)
+*.bin
