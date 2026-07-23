@@ -215,10 +215,13 @@ sudo usermod -aG plugdev $USER
 
 - **AWG not supported** — the arbitrary waveform generator output is not yet
   exposed through the sigrok output model. Planned for a future phase.
-- **Trigger modes** — only auto (force-trigger) mode is currently active.
-  Edge trigger configuration registers are written but the acquisition loop
-  always issues `FORCE_TRIGGER` for continuous data flow. Hardware-triggered
-  single-shot capture is a planned improvement.
+- **Trigger modes** — the driver always issues `FORCE_TRIGGER` for continuous
+  data flow and does not yet expose `SR_CONF_TRIGGER_SOURCE`,
+  `SR_CONF_TRIGGER_SLOPE`, or `SR_CONF_TRIGGER_LEVEL`. This is a driver
+  limitation: sigrok's framework fully supports hardware trigger configuration
+  (as used by e.g. `hantek-dso` and `rigol-ds`), and the SmartScope FPGA
+  has the necessary registers. Implementing edge/level/single-shot triggering
+  is a planned improvement.
 - **V/div mapping** — the 9 hardware gain combinations are mapped to 8 discrete
   V/div steps. The `mul=1.1` multiplier at `div=1` is collapsed with the
   `mul=2` entry for UI simplicity.
