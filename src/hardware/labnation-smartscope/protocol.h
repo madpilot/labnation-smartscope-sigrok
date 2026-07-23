@@ -286,6 +286,7 @@ struct dev_context {
 	enum acq_state state;
 	uint64_t limit_samples;
 	uint64_t samples_sent;
+	gboolean roll_mode;    /* TRUE = continuous roll; no sample limit applied */
 
 	/* Input decimation index (samplerate = 100e6 / 2^n) */
 	uint8_t decimation;

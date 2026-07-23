@@ -101,6 +101,7 @@ static const uint32_t drvopts[] = {
 };
 
 static const uint32_t devopts[] = {
+	SR_CONF_CONTINUOUS,
 	SR_CONF_CONN           | SR_CONF_GET,
 	SR_CONF_LIMIT_SAMPLES  | SR_CONF_GET | SR_CONF_SET,
 	SR_CONF_SAMPLERATE     | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
@@ -625,6 +626,20 @@ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 
 	devc->samples_sent = 0;
 	devc->state = ACQ_RUNNING;
+
+	/*
+	 * Roll (continuous) mode: engage when no sample limit is set.
+	 * The FPGA STR_ROLL strobe enables the hardware scroll buffer;
+	 * we also force ACQ_MODE_AUTO so the device never stalls waiting
+	 * for a trigger.
+	 */
+	devc->roll_mode = (devc->limit_samples == 0);
+	ret = smartscope_write_strobe((struct sr_dev_inst *)sdi,
+	                              STR_ROLL, devc->roll_mode);
+	if (ret != SR_OK)
+		return ret;
+	if (devc->roll_mode)
+		devc->trigger_acq_mode = ACQ_MODE_AUTO;
 
 	/*
 	 * Check whether any logic channels are enabled by the user.

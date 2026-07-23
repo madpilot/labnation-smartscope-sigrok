@@ -29,11 +29,15 @@ Supported features (v1)
   - 8 logic analyser channels (D0–D7); sacrifices one analog channel
   - Per-device EEPROM calibration applied during voltage conversion
 
-Not yet supported (planned for v2):
-  - Arbitrary waveform generator (AWG)
-  - Pulse-width trigger mode
-  - Roll/continuous mode
-  - Single-capture acquisition mode
+Not yet supported:
+  - Arbitrary waveform generator (AWG) — no sigrok output model exists
+  - Pulse-width trigger mode — no standard sigrok config key for analog PW
+
+Notes:
+  - Roll/continuous mode: supported via SR_CONF_CONTINUOUS. Enabled
+    automatically when no sample limit is set (limit_samples=0).
+  - Single-capture: use --samples 1 or limit_samples=1; no dedicated
+    sigrok key is needed.
 
 
 Firmware

@@ -44,9 +44,11 @@ driver — until now.
 - **Hardware trigger** — edge trigger (rising / falling / either) on CH1, CH2, or
   external; configurable level; auto / normal / single acquisition modes via
   `SR_CONF_TRIGGER_SOURCE`, `SR_CONF_TRIGGER_SLOPE`, `SR_CONF_TRIGGER_LEVEL`
-- **sigrok config keys** — `SR_CONF_SAMPLERATE`, `SR_CONF_VDIV`, `SR_CONF_COUPLING`,
-  `SR_CONF_LIMIT_SAMPLES`, `SR_CONF_CONN`, `SR_CONF_TRIGGER_SOURCE`,
-  `SR_CONF_TRIGGER_SLOPE`, `SR_CONF_TRIGGER_LEVEL`
+- **Roll / continuous mode** — `SR_CONF_CONTINUOUS`; engages `STR_ROLL` on the
+  FPGA when no sample limit is set, streaming indefinitely until interrupted
+- **sigrok config keys** — `SR_CONF_CONTINUOUS`, `SR_CONF_SAMPLERATE`,
+  `SR_CONF_VDIV`, `SR_CONF_COUPLING`, `SR_CONF_LIMIT_SAMPLES`, `SR_CONF_CONN`,
+  `SR_CONF_TRIGGER_SOURCE`, `SR_CONF_TRIGGER_SLOPE`, `SR_CONF_TRIGGER_LEVEL`
 
 ---
 
@@ -197,6 +199,16 @@ sigrok-cli --driver labnation-smartscope \
            --output-format csv
 ```
 
+### Continuous / roll mode
+
+Omit `--samples` to stream indefinitely (Ctrl-C to stop):
+
+```bash
+sigrok-cli --driver labnation-smartscope \
+           --channels CH1,CH2 \
+           --output-format csv
+```
+
 ### Save to sigrok session file
 
 ```bash
@@ -239,10 +251,10 @@ sudo usermod -aG plugdev $USER
 
 - **AWG not supported** — the arbitrary waveform generator output is not yet
   exposed through the sigrok output model. Planned for a future phase.
-- **No `SR_CONF_TRIGGER_MODE`** — sigrok does not have a standard key for
+- **No `SR_CONF_TRIGGER_MODE`** — sigrok has no standard key for
   auto / normal / single acquisition mode selection. Auto mode (with
-  `FORCE_TRIGGER` fallback) is the default; normal and single modes can be
-  set internally but are not yet exposed as a config key.
+  `FORCE_TRIGGER` fallback) is the default. Single-capture behaviour is
+  achieved with `--samples 1` / `limit_samples=1`.
 - **V/div mapping** — the 9 hardware gain combinations (3 dividers × 3
   multipliers) are mapped to 8 discrete V/div steps. The lowest-gain
   `mul=1.1` / `div=1` combination is omitted for a cleaner UI range.
@@ -263,6 +275,7 @@ Verified against real hardware (S/N `024460CDA12`):
 | Analog at 10 MHz, 2 ch | Calibrated voltage data on both channels |
 | Analog at 100 MHz, 1 ch | Working |
 | Logic analyser, 8 ch | D0–D7 data at 100 MHz |
+| Roll/continuous mode | Streams indefinitely with no sample limit; stopped cleanly with Ctrl-C |
 
 ---
 
