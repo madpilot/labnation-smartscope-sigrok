@@ -1,0 +1,6 @@
+# Patch for libsigrok/configure.ac
+#
+# Add this line in the SR_DRIVER() block, keeping alphabetical order
+# (after "kingst-la2016", before "lascar-el-usb"):
+#
+# SR_DRIVER([LabNation SmartScope], [labnation-smartscope], [sr_labnation_smartscope_driver_info])

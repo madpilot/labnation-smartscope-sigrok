@@ -1,0 +1,699 @@
+/*
+ * This file is part of the libsigrok project.
+ *
+ * Copyright (C) 2024 libsigrok contributors
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#include <config.h>
+#include <math.h>
+#include "protocol.h"
+
+/* GLib event loop polling interval (ms) */
+#define TICK_MS  50
+
+/*
+ * Supported sample rates: 100 Msps / 2^n, n = 0..9
+ */
+static const uint64_t samplerates[] = {
+	SR_MHZ(100),
+	SR_MHZ(50),
+	SR_MHZ(25),
+	SR_MHZ(12) + SR_MHZ(1) / 2, /* 12.5 MHz */
+	SR_MHZ(6) + SR_KHZ(250),    /* 6.25 MHz */
+	SR_MHZ(3) + SR_KHZ(125),    /* 3.125 MHz */
+	SR_MHZ(1) + SR_KHZ(562) + 500, /* 1.5625 MHz */
+	SR_KHZ(781) + 250,          /* 781.25 kHz */
+	SR_KHZ(390) + 625,          /* 390.625 kHz */
+	195313,                      /* 195.3125 kHz (100 MHz / 2^9, rounded) */
+};
+
+/*
+ * V/div settings (numerator/denominator in V).
+ * Based on BASE_RANGE_V / divider × multiplier, picking representative values:
+ *   div=1,  mul=1.1  → ~1.43 V range  ≈ 143 mV/div  (10 divs)
+ *   div=1,  mul=2    → ~2.6 V range   ≈ 260 mV/div
+ *   div=1,  mul=3    → ~3.9 V range   ≈ 390 mV/div
+ *   div=6,  mul=1.1  → ~239 mV range  ≈ 23.9 mV/div
+ *   div=6,  mul=2    → ~433 mV range  ≈ 43.3 mV/div
+ *   div=6,  mul=3    → ~650 mV range  ≈ 65 mV/div
+ *   div=36, mul=1.1  → ~39.8 mV range ≈ 4.0 mV/div
+ *   div=36, mul=2    → ~72 mV range   ≈ 7.2 mV/div
+ *   div=36, mul=3    → ~108 mV range  ≈ 10.8 mV/div
+ * We expose these as rational V/div pairs (Vrange/10 per div).
+ */
+static const uint64_t vdivs[][2] = {
+	/* mV/div as { numerator_mV, denominator } */
+	{ 10,   1000 }, /* 10 mV — div=36, mul=3 */
+	{ 20,   1000 }, /* 20 mV — div=36, mul=2 */
+	{ 50,   1000 }, /* 50 mV — div=6, mul=1.1 */
+	{ 100,  1000 }, /* 100 mV — div=6, mul=2 */
+	{ 200,  1000 }, /* 200 mV — div=6, mul=3 */
+	{ 500,  1000 }, /* 500 mV — div=1, mul=1.1 */
+	{ 1,    1    }, /* 1 V   — div=1, mul=2 */
+	{ 2,    1    }, /* 2 V   — div=1, mul=3 */
+};
+
+/*
+ * Map from vdivs index to (div_idx, mul_idx).
+ * Ordered to match the vdivs table above.
+ */
+static const int vdiv_to_divmul[][2] = {
+	{ 2, 2 }, /* div=36, mul=3 */
+	{ 2, 1 }, /* div=36, mul=2 */
+	{ 1, 0 }, /* div=6, mul=1.1 */
+	{ 1, 1 }, /* div=6, mul=2 */
+	{ 1, 2 }, /* div=6, mul=3 */
+	{ 0, 0 }, /* div=1, mul=1.1 */
+	{ 0, 1 }, /* div=1, mul=2 */
+	{ 0, 2 }, /* div=1, mul=3 */
+};
+#define N_VDIVS G_N_ELEMENTS(vdivs)
+
+static const char *coupling_opts[] = { "AC", "DC" };
+
+/* Trigger source strings; order matches enum trig_source */
+static const char *trigger_sources[] = { "CH1", "CH2", "EXT" };
+
+/* Trigger slope strings; order matches enum trig_slope */
+static const char *trigger_slopes[] = { "r", "f", "e" };
+
+
+static const uint32_t scanopts[] = {
+	SR_CONF_CONN,
+};
+
+static const uint32_t drvopts[] = {
+	SR_CONF_OSCILLOSCOPE,
+};
+
+static const uint32_t devopts[] = {
+	SR_CONF_CONN           | SR_CONF_GET,
+	SR_CONF_LIMIT_SAMPLES  | SR_CONF_GET | SR_CONF_SET,
+	SR_CONF_SAMPLERATE     | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
+	SR_CONF_TRIGGER_SOURCE | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
+	SR_CONF_TRIGGER_SLOPE  | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
+	SR_CONF_TRIGGER_LEVEL  | SR_CONF_GET | SR_CONF_SET,
+};
+
+static const uint32_t devopts_cg[] = {
+	SR_CONF_VDIV    | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
+	SR_CONF_COUPLING | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
+};
+
+static const char *analog_channel_names[] = { "CH1", "CH2" };
+
+/* --------------------------------------------------------------------------
+ * Helper: find the closest V/div index for a given (div_idx, mul_idx) pair.
+ * -------------------------------------------------------------------------- */
+static int divmul_to_vdiv_idx(int di, int mi)
+{
+	for (unsigned i = 0; i < N_VDIVS; i++) {
+		if (vdiv_to_divmul[i][0] == di && vdiv_to_divmul[i][1] == mi)
+			return (int)i;
+	}
+	return 5; /* default: 500 mV/div */
+}
+
+/* --------------------------------------------------------------------------
+ * Device instance construction
+ * -------------------------------------------------------------------------- */
+
+static struct sr_dev_inst *smartscope_dev_new(void)
+{
+	struct sr_dev_inst *sdi;
+	struct sr_channel *ch;
+	struct sr_channel_group *cg;
+	struct dev_context *devc;
+
+	sdi = g_malloc0(sizeof(struct sr_dev_inst));
+	sdi->status = SR_ST_INACTIVE;
+	sdi->vendor = g_strdup("LabNation");
+	sdi->model  = g_strdup("SmartScope");
+
+	/* Two analog channels, each in its own channel group */
+	for (int i = 0; i < NUM_ANALOG_CHANNELS; i++) {
+		ch = sr_channel_new(sdi, i, SR_CHANNEL_ANALOG, TRUE,
+				analog_channel_names[i]);
+		cg = sr_channel_group_new(sdi, analog_channel_names[i], NULL);
+		cg->channels = g_slist_append(cg->channels, ch);
+	}
+
+	/* Eight logic channels (D0..D7), no separate channel group for now */
+	for (int i = 0; i < NUM_LOGIC_CHANNELS; i++) {
+		char name[8];
+		snprintf(name, sizeof(name), "D%d", i);
+		sr_channel_new(sdi, NUM_ANALOG_CHANNELS + i,
+				SR_CHANNEL_LOGIC, FALSE, name);
+	}
+
+	devc = g_malloc0(sizeof(struct dev_context));
+	devc->samplerate       = SR_MHZ(100);
+	devc->decimation       = 0;
+	devc->limit_samples    = 0;
+	devc->state            = ACQ_IDLE;
+
+	/* Trigger defaults: auto mode, CH1, rising edge, 0 V level */
+	devc->trigger_source   = TRIG_SRC_CH1;
+	devc->trigger_slope    = TRIG_SLOPE_RISING;
+	devc->trigger_level_v  = 0.0;
+	devc->trigger_level    = 127; /* midscale ADC code */
+	devc->trigger_acq_mode = ACQ_MODE_AUTO;
+
+	for (int i = 0; i < NUM_ANALOG_CHANNELS; i++) {
+		devc->div_idx[i]    = 0;
+		devc->mul_idx[i]    = 0;
+		devc->dc_coupling[i] = TRUE;
+		devc->yoffset[i]    = 127;
+	}
+	devc->adc_timing_value = 24;
+	devc->la_enabled = FALSE;
+
+	sdi->priv = devc;
+
+	return sdi;
+}
+
+static void clear_helper(struct dev_context *devc)
+{
+	(void)devc;
+}
+
+static int dev_clear(const struct sr_dev_driver *di)
+{
+	return std_dev_clear_with_callback(di,
+			(std_dev_clear_callback)clear_helper);
+}
+
+/* --------------------------------------------------------------------------
+ * scan()
+ * -------------------------------------------------------------------------- */
+
+static GSList *scan(struct sr_dev_driver *di, GSList *options)
+{
+	struct drv_context *drvc = di->context;
+	struct sr_dev_inst *sdi;
+	struct dev_context *devc;
+	struct sr_usb_dev_inst *usb;
+	struct sr_config *src;
+	GSList *l, *devices, *conn_devices;
+	struct libusb_device_descriptor des;
+	struct libusb_device_handle *hdl;
+	libusb_device **devlist;
+	const char *conn = NULL;
+	char connection_id[64];
+	char serial_num[64];
+	int ret;
+
+	devices = NULL;
+	conn_devices = NULL;
+
+	for (l = options; l; l = l->next) {
+		src = l->data;
+		if (src->key == SR_CONF_CONN) {
+			conn = g_variant_get_string(src->data, NULL);
+			break;
+		}
+	}
+
+	if (conn)
+		conn_devices = sr_usb_find(drvc->sr_ctx->libusb_ctx, conn);
+
+	libusb_get_device_list(drvc->sr_ctx->libusb_ctx, &devlist);
+	for (int i = 0; devlist[i]; i++) {
+		if (conn) {
+			gboolean match = FALSE;
+			for (l = conn_devices; l; l = l->next) {
+				usb = l->data;
+				if (usb->bus == libusb_get_bus_number(devlist[i]) &&
+				    usb->address == libusb_get_device_address(devlist[i])) {
+					match = TRUE;
+					break;
+				}
+			}
+			if (!match)
+				continue;
+		}
+
+		libusb_get_device_descriptor(devlist[i], &des);
+
+		if (des.idVendor != SMARTSCOPE_VID)
+			continue;
+		if (des.idProduct != SMARTSCOPE_PID_1 &&
+		    des.idProduct != SMARTSCOPE_PID_2)
+			continue;
+
+		if (usb_get_port_path(devlist[i], connection_id,
+					sizeof(connection_id)) < 0)
+			continue;
+
+		/*
+		 * Open the device briefly to read the serial number string.
+		 * We need it to select the correct model-specific FPGA bitstream.
+		 */
+		serial_num[0] = '\0';
+		if ((ret = libusb_open(devlist[i], &hdl)) < 0) {
+			sr_warn("Failed to open %s to read serial: %s.",
+				connection_id, libusb_error_name(ret));
+		} else {
+			if (des.iSerialNumber == 0) {
+				sr_warn("Device at %s has no serial number descriptor.",
+					connection_id);
+			} else if ((ret = libusb_get_string_descriptor_ascii(hdl,
+					des.iSerialNumber,
+					(unsigned char *)serial_num,
+					sizeof(serial_num))) < 0) {
+				sr_warn("Failed to read serial number from %s: %s.",
+					connection_id, libusb_error_name(ret));
+				serial_num[0] = '\0';
+			} else {
+				sr_dbg("SmartScope at %s serial: '%s'.",
+					connection_id, serial_num);
+			}
+			libusb_close(hdl);
+		}
+
+		sr_dbg("Found LabNation SmartScope at %s.", connection_id);
+
+		sdi = smartscope_dev_new();
+		sdi->connection_id = g_strdup(connection_id);
+		sdi->serial_num = g_strdup(serial_num);
+		sdi->inst_type = SR_INST_USB;
+		sdi->conn = sr_usb_dev_inst_new(
+				libusb_get_bus_number(devlist[i]),
+				libusb_get_device_address(devlist[i]),
+				NULL);
+
+		/* Select the model-specific FPGA firmware from the serial number */
+		devc = sdi->priv;
+		smartscope_firmware_name_for_serial(
+			serial_num[0] ? serial_num : NULL,
+			devc->firmware, sizeof(devc->firmware));
+
+		devices = g_slist_append(devices, sdi);
+	}
+
+	libusb_free_device_list(devlist, 1);
+	g_slist_free_full(conn_devices, (GDestroyNotify)sr_usb_dev_inst_free);
+
+	return std_scan_complete(di, devices);
+}
+
+/* --------------------------------------------------------------------------
+ * dev_open()
+ * -------------------------------------------------------------------------- */
+
+static int dev_open(struct sr_dev_inst *sdi)
+{
+	struct drv_context *drvc = sdi->driver->context;
+	struct sr_usb_dev_inst *usb = sdi->conn;
+	struct libusb_device_descriptor des;
+	libusb_device **devlist;
+	char connection_id[64];
+	int ret = SR_ERR;
+
+	libusb_get_device_list(drvc->sr_ctx->libusb_ctx, &devlist);
+	for (int i = 0; devlist[i]; i++) {
+		libusb_get_device_descriptor(devlist[i], &des);
+
+		if (des.idVendor != SMARTSCOPE_VID)
+			continue;
+		if (des.idProduct != SMARTSCOPE_PID_1 &&
+		    des.idProduct != SMARTSCOPE_PID_2)
+			continue;
+
+		if (usb_get_port_path(devlist[i], connection_id,
+					sizeof(connection_id)) < 0)
+			continue;
+
+		if (strcmp(sdi->connection_id, connection_id))
+			continue;
+
+		if (libusb_open(devlist[i], &usb->devhdl) < 0) {
+			sr_err("Failed to open USB device.");
+			break;
+		}
+
+		if (libusb_set_configuration(usb->devhdl, USB_CONFIGURATION) < 0) {
+			sr_err("Failed to set USB configuration.");
+			libusb_close(usb->devhdl);
+			usb->devhdl = NULL;
+			break;
+		}
+
+		ret = libusb_claim_interface(usb->devhdl, USB_INTERFACE);
+		if (ret < 0) {
+			sr_err("Failed to claim USB interface: %s.",
+				libusb_error_name(ret));
+			libusb_close(usb->devhdl);
+			usb->devhdl = NULL;
+			ret = SR_ERR;
+			break;
+		}
+
+		sdi->status = SR_ST_ACTIVE;
+		ret = SR_OK;
+		break;
+	}
+	libusb_free_device_list(devlist, 1);
+
+	if (ret != SR_OK)
+		return ret;
+
+	/* Run full hardware initialization */
+	ret = smartscope_init_hardware(sdi);
+	if (ret != SR_OK) {
+		sr_err("Hardware initialization failed.");
+		libusb_release_interface(usb->devhdl, USB_INTERFACE);
+		libusb_close(usb->devhdl);
+		usb->devhdl = NULL;
+		sdi->status = SR_ST_INACTIVE;
+		return ret;
+	}
+
+	sr_info("LabNation SmartScope opened and initialized.");
+	return SR_OK;
+}
+
+/* --------------------------------------------------------------------------
+ * dev_close()
+ * -------------------------------------------------------------------------- */
+
+static int dev_close(struct sr_dev_inst *sdi)
+{
+	struct sr_usb_dev_inst *usb = sdi->conn;
+
+	if (!usb->devhdl)
+		return SR_OK;
+
+	sr_info("Closing SmartScope on %d.%d.", usb->bus, usb->address);
+
+	smartscope_flush_ep1(sdi);
+	libusb_release_interface(usb->devhdl, USB_INTERFACE);
+	libusb_close(usb->devhdl);
+	usb->devhdl = NULL;
+	sdi->status = SR_ST_INACTIVE;
+
+	return SR_OK;
+}
+
+/* --------------------------------------------------------------------------
+ * config_get()
+ * -------------------------------------------------------------------------- */
+
+static int config_get(uint32_t key, GVariant **data,
+		const struct sr_dev_inst *sdi,
+		const struct sr_channel_group *cg)
+{
+	struct dev_context *devc;
+	struct sr_usb_dev_inst *usb;
+
+	if (!sdi)
+		return SR_ERR_ARG;
+
+	devc = sdi->priv;
+
+	if (!cg) {
+		switch (key) {
+		case SR_CONF_CONN:
+			usb = sdi->conn;
+			*data = g_variant_new_printf("%d.%d",
+					usb->bus, usb->address);
+			break;
+		case SR_CONF_SAMPLERATE:
+			*data = g_variant_new_uint64(devc->samplerate);
+			break;
+		case SR_CONF_LIMIT_SAMPLES:
+			*data = g_variant_new_uint64(devc->limit_samples);
+			break;
+		case SR_CONF_TRIGGER_SOURCE:
+			*data = g_variant_new_string(
+				trigger_sources[devc->trigger_source]);
+			break;
+		case SR_CONF_TRIGGER_SLOPE:
+			*data = g_variant_new_string(
+				trigger_slopes[devc->trigger_slope]);
+			break;
+		case SR_CONF_TRIGGER_LEVEL:
+			*data = g_variant_new_double(devc->trigger_level_v);
+			break;
+		default:
+			return SR_ERR_NA;
+		}
+	} else {
+		/* Channel-group-level options */
+		int ch_idx;
+		if (sdi->channel_groups->data == cg)
+			ch_idx = 0;
+		else if (sdi->channel_groups->next &&
+		         sdi->channel_groups->next->data == cg)
+			ch_idx = 1;
+		else
+			return SR_ERR_ARG;
+
+		switch (key) {
+		case SR_CONF_VDIV: {
+			int vi = divmul_to_vdiv_idx(devc->div_idx[ch_idx],
+					devc->mul_idx[ch_idx]);
+			*data = g_variant_new("(tt)",
+					vdivs[vi][0], vdivs[vi][1]);
+			break;
+		}
+		case SR_CONF_COUPLING:
+			*data = g_variant_new_string(
+					devc->dc_coupling[ch_idx] ? "DC" : "AC");
+			break;
+		default:
+			return SR_ERR_NA;
+		}
+	}
+
+	return SR_OK;
+}
+
+/* --------------------------------------------------------------------------
+ * config_set()
+ * -------------------------------------------------------------------------- */
+
+static int config_set(uint32_t key, GVariant *data,
+		const struct sr_dev_inst *sdi,
+		const struct sr_channel_group *cg)
+{
+	struct dev_context *devc = sdi->priv;
+
+	if (!cg) {
+		switch (key) {
+		case SR_CONF_SAMPLERATE:
+			return smartscope_set_samplerate(
+					(struct sr_dev_inst *)sdi,
+					g_variant_get_uint64(data));
+		case SR_CONF_LIMIT_SAMPLES:
+			devc->limit_samples = g_variant_get_uint64(data);
+			break;
+		case SR_CONF_TRIGGER_SOURCE: {
+			int idx = std_str_idx(data, ARRAY_AND_SIZE(trigger_sources));
+			if (idx < 0)
+				return SR_ERR_ARG;
+			devc->trigger_source = (enum trig_source)idx;
+			return smartscope_apply_trigger((struct sr_dev_inst *)sdi);
+		}
+		case SR_CONF_TRIGGER_SLOPE: {
+			int idx = std_str_idx(data, ARRAY_AND_SIZE(trigger_slopes));
+			if (idx < 0)
+				return SR_ERR_ARG;
+			devc->trigger_slope = (enum trig_slope)idx;
+			return smartscope_apply_trigger((struct sr_dev_inst *)sdi);
+		}
+		case SR_CONF_TRIGGER_LEVEL: {
+			double v = g_variant_get_double(data);
+			devc->trigger_level_v = v;
+			return smartscope_apply_trigger((struct sr_dev_inst *)sdi);
+		}
+		default:
+			return SR_ERR_NA;
+		}
+	} else {
+		int ch_idx;
+		if (sdi->channel_groups->data == cg)
+			ch_idx = 0;
+		else if (sdi->channel_groups->next &&
+		         sdi->channel_groups->next->data == cg)
+			ch_idx = 1;
+		else
+			return SR_ERR_ARG;
+
+		switch (key) {
+		case SR_CONF_VDIV: {
+			int idx = std_u64_tuple_idx(data, vdivs, N_VDIVS);
+			if (idx < 0)
+				return SR_ERR_ARG;
+			return smartscope_set_vdiv(
+					(struct sr_dev_inst *)sdi,
+					ch_idx,
+					vdiv_to_divmul[idx][0],
+					vdiv_to_divmul[idx][1]);
+		}
+		case SR_CONF_COUPLING: {
+			int idx = std_str_idx(data,
+					coupling_opts,
+					G_N_ELEMENTS(coupling_opts));
+			if (idx < 0)
+				return SR_ERR_ARG;
+			/* idx 0 = AC, idx 1 = DC */
+			return smartscope_set_coupling(
+					(struct sr_dev_inst *)sdi,
+					ch_idx,
+					idx == 1 ? TRUE : FALSE);
+		}
+		default:
+			return SR_ERR_NA;
+		}
+	}
+
+	return SR_OK;
+}
+
+/* --------------------------------------------------------------------------
+ * config_list()
+ * -------------------------------------------------------------------------- */
+
+static int config_list(uint32_t key, GVariant **data,
+		const struct sr_dev_inst *sdi,
+		const struct sr_channel_group *cg)
+{
+	if (!cg) {
+		switch (key) {
+		case SR_CONF_SCAN_OPTIONS:
+		case SR_CONF_DEVICE_OPTIONS:
+			return STD_CONFIG_LIST(key, data, sdi, cg,
+					scanopts, drvopts, devopts);
+		case SR_CONF_SAMPLERATE:
+			*data = std_gvar_samplerates(ARRAY_AND_SIZE(samplerates));
+			break;
+		case SR_CONF_TRIGGER_SOURCE:
+			*data = g_variant_new_strv(ARRAY_AND_SIZE(trigger_sources));
+			break;
+		case SR_CONF_TRIGGER_SLOPE:
+			*data = g_variant_new_strv(ARRAY_AND_SIZE(trigger_slopes));
+			break;
+		default:
+			return SR_ERR_NA;
+		}
+	} else {
+		switch (key) {
+		case SR_CONF_DEVICE_OPTIONS:
+			*data = std_gvar_array_u32(ARRAY_AND_SIZE(devopts_cg));
+			break;
+		case SR_CONF_VDIV:
+			*data = std_gvar_tuple_array(vdivs, N_VDIVS);
+			break;
+		case SR_CONF_COUPLING:
+			*data = g_variant_new_strv(coupling_opts,
+					G_N_ELEMENTS(coupling_opts));
+			break;
+		default:
+			return SR_ERR_NA;
+		}
+	}
+
+	return SR_OK;
+}
+
+/* --------------------------------------------------------------------------
+ * dev_acquisition_start()
+ * -------------------------------------------------------------------------- */
+
+static int dev_acquisition_start(const struct sr_dev_inst *sdi)
+{
+	struct dev_context *devc = sdi->priv;
+	struct sr_dev_driver *di = sdi->driver;
+	struct drv_context *drvc = di->context;
+	int ret;
+
+	devc->samples_sent = 0;
+	devc->state = ACQ_RUNNING;
+
+	/*
+	 * Check whether any logic channels are enabled by the user.
+	 * If so, activate LA mode on the hardware (sacrifices one analog ch).
+	 */
+	devc->la_enabled = FALSE;
+	for (const GSList *l = sdi->channels; l; l = l->next) {
+		const struct sr_channel *ch = l->data;
+		if (ch->type == SR_CHANNEL_LOGIC && ch->enabled) {
+			devc->la_enabled = TRUE;
+			break;
+		}
+	}
+	ret = smartscope_write_strobe((struct sr_dev_inst *)sdi,
+	                              STR_LA_ENABLE, devc->la_enabled);
+	if (ret != SR_OK)
+		return ret;
+
+	/* Write all trigger and acquisition-mode settings to hardware */
+	ret = smartscope_apply_trigger((struct sr_dev_inst *)sdi);
+	if (ret != SR_OK)
+		return ret;
+
+	ret = smartscope_commit_settings(sdi);
+	if (ret != SR_OK)
+		return ret;
+
+	std_session_send_df_header(sdi);
+
+	/* Register USB event source */
+	usb_source_add(sdi->session, drvc->sr_ctx, TICK_MS,
+			smartscope_receive_data, (void *)sdi);
+
+	/* Start acquisition */
+	return smartscope_acq_start((struct sr_dev_inst *)sdi);
+}
+
+/* --------------------------------------------------------------------------
+ * dev_acquisition_stop()
+ * -------------------------------------------------------------------------- */
+
+static int dev_acquisition_stop(struct sr_dev_inst *sdi)
+{
+	struct dev_context *devc = sdi->priv;
+
+	devc->state = ACQ_STOPPING;
+
+	return SR_OK;
+}
+
+/* --------------------------------------------------------------------------
+ * Driver info table
+ * -------------------------------------------------------------------------- */
+
+static struct sr_dev_driver labnation_smartscope_driver_info = {
+	.name            = "labnation-smartscope",
+	.longname        = "LabNation SmartScope",
+	.api_version     = 1,
+	.init            = std_init,
+	.cleanup         = std_cleanup,
+	.scan            = scan,
+	.dev_list        = std_dev_list,
+	.dev_clear       = dev_clear,
+	.config_get      = config_get,
+	.config_set      = config_set,
+	.config_list     = config_list,
+	.dev_open        = dev_open,
+	.dev_close       = dev_close,
+	.dev_acquisition_start = dev_acquisition_start,
+	.dev_acquisition_stop  = dev_acquisition_stop,
+	.context         = NULL,
+};
+SR_REGISTER_DEV_DRIVER(labnation_smartscope_driver_info);

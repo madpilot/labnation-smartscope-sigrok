@@ -1,0 +1,11 @@
+# Patch for libsigrok/src/hardware/Makefile.am
+#
+# Add this block alongside the other HW_* conditional blocks,
+# keeping alphabetical order (after "kingst-la2016", before "lascar-el-usb"):
+#
+# if HW_LABNATION_SMARTSCOPE
+# libsigrok_la_SOURCES += \
+# 	hardware/labnation-smartscope/api.c \
+# 	hardware/labnation-smartscope/protocol.c \
+# 	hardware/labnation-smartscope/protocol.h
+# endif

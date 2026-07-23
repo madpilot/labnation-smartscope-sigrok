@@ -1,0 +1,121 @@
+LabNation SmartScope — libsigrok driver
+========================================
+
+Vendor:  LabNation
+Device:  SmartScope
+Website: https://github.com/labnation/DeviceInterface
+
+
+Hardware overview
+-----------------
+The SmartScope is a dual-channel, 100 Msps, 8-bit USB oscilloscope with
+an optional 8-channel logic analyser and an arbitrary waveform generator.
+It is fully open-source (hardware + software, GPLv3).
+
+  VID/PID: 0x04D8 / 0x0052 or 0xF4B5
+  ADC:     MAX19506, dual-channel 8-bit
+  FPGA:    Xilinx Spartan 6 (configured from host on every power cycle)
+  PIC MCU: bridges USB to FPGA via I2C/SPI
+
+
+Supported features (v1)
+-----------------------
+  - 2 analog channels (CH1, CH2)
+  - Sample rates: 100 MHz down to ~195 kHz (100e6 / 2^n, n = 0..9)
+  - Per-channel V/div: 50 mV – 10 V/div (8 steps)
+  - Per-channel AC/DC coupling
+  - Edge trigger (rising/falling/either) on CH1, CH2, or external
+  - Trigger level (hardware)
+  - 8 logic analyser channels (D0–D7); sacrifices one analog channel
+  - Per-device EEPROM calibration applied during voltage conversion
+
+Not yet supported (planned for v2):
+  - Arbitrary waveform generator (AWG)
+  - Pulse-width trigger mode
+  - Roll/continuous mode
+  - Single-capture acquisition mode
+
+
+Firmware
+--------
+The FPGA bitstream must be installed as:
+
+  $prefix/share/sigrok-firmware/labnation-smartscope.bin
+
+The bitstream is available from the DeviceInterface repository
+(GPLv3) under blobs/SmartScope_*.bin.  Confirm redistribution terms
+before packaging.  If redistribution is restricted, use the extraction
+script in sigrok-util to pull the file from the vendor application
+archive.
+
+
+Usage
+-----
+  # Scan for devices
+  sigrok-cli --driver labnation-smartscope --scan
+
+  # Capture 10000 samples at 10 MHz, CSV output
+  sigrok-cli --driver labnation-smartscope \
+             --config samplerate=10000000 \
+             --samples 10000 -O csv
+
+  # 1 V/div, DC coupling on CH1; 500 mV/div AC on CH2
+  sigrok-cli --driver labnation-smartscope \
+             --channel-group CH1 --config vdiv=1:1,coupling=DC \
+             --channel-group CH2 --config vdiv=500:1000,coupling=AC \
+             --samples 10000
+
+  # Logic analyser (D0–D7 on CH2, CH2 analog is sacrificed)
+  sigrok-cli --driver labnation-smartscope \
+             --config num_logic_channels=8 \
+             --channels D0,D1,D2,D3 --samples 1000
+
+
+Building
+--------
+From the libsigrok root directory:
+
+  ./autogen.sh
+  ./configure --prefix=/usr/local --enable-labnation-smartscope
+  make -j$(nproc)
+  sudo make install
+
+Requires: libusb-1.0, libglib-2.0.
+
+Build system changes required (see *.patch files alongside this driver):
+  - configure.ac     — SR_DRIVER() entry
+  - src/hardware/Makefile.am — HW_LABNATION_SMARTSCOPE source block
+  - src/drivers.c   — extern declaration and drivers[] entry
+
+
+Known issues / gotchas
+----------------------
+1. The 10 ms sleep after PROGRAM_FPGA_START is mandatory.  Without it,
+   the FPGA INIT pin may not rise before the bitstream starts flowing,
+   causing a silent misconfiguration on some platforms.
+
+2. EP1 must be flushed before and after the FPGA bitstream upload.
+
+3. ADC timing calibration (DATA_CLK_TIMING ramp test) is run on every
+   dev_open().  Skipping it causes garbled waveforms.
+
+4. Always verify the 'L','N' magic bytes in the 64-byte acquisition
+   header before parsing.  A wrong magic means stale or garbage data —
+   discard and continue.
+
+5. Calibration coefficients are per-channel × per-gain-combination
+   (3 dividers × 3 multipliers × 2 channels = 18 triples).  All are
+   read from EEPROM at open time.
+
+6. The AWG (arbitrary waveform generator) is not supported in this
+   driver version.  The AWG I2C address (0x0E) and bulk write commands
+   (I2C_WRITE_START / I2C_WRITE_BULK / I2C_WRITE_STOP) are defined in
+   protocol.h for future use.
+
+
+Protocol reference
+------------------
+See PROTOCOL.md in the smarterscope research repository for the full
+reverse-engineered USB protocol documentation.
+
+Primary C# reference: https://github.com/labnation/DeviceInterface
