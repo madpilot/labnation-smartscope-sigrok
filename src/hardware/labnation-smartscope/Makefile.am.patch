@@ -9,8 +9,3 @@
 # 	src/hardware/labnation-smartscope/protocol.c \
 # 	src/hardware/labnation-smartscope/api.c
 # endif
-#
-# NOTE: the target MUST be src_libdrivers_la_SOURCES, not libsigrok_la_SOURCES.
-# Using libsigrok_la_SOURCES compiles the files but does not link the driver
-# into the drivers library, causing "--scan" to report:
-#   "Driver labnation-smartscope not found."
