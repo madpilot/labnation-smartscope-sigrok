@@ -101,12 +101,17 @@ SR_DRIVER([LabNation SmartScope], [labnation-smartscope], [libusb])
 **`Makefile.am`** — add a source block in alphabetical order:
 ```makefile
 if HW_LABNATION_SMARTSCOPE
-libsigrok_la_SOURCES += \
-    src/hardware/labnation-smartscope/protocol.h \
-    src/hardware/labnation-smartscope/protocol.c \
-    src/hardware/labnation-smartscope/api.c
+src_libdrivers_la_SOURCES += \
+	src/hardware/labnation-smartscope/protocol.h \
+	src/hardware/labnation-smartscope/protocol.c \
+	src/hardware/labnation-smartscope/api.c
 endif
 ```
+
+> **Important:** the target must be `src_libdrivers_la_SOURCES`, not
+> `libsigrok_la_SOURCES`. Using the wrong target compiles the files but
+> does not link the driver, causing `--scan` to report
+> `Driver labnation-smartscope not found.`
 
 The `src/drivers.c` change is **not required** — the driver uses
 `SR_REGISTER_DEV_DRIVER()` which self-registers via a linker section.
