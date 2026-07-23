@@ -14,8 +14,13 @@ driver — until now.
 
 | Path | Description |
 |------|-------------|
-| `labnation-smartscope/` | Driver source (`api.c`, `protocol.c`, `protocol.h`) |
-| `build-system.patch` | Patch for `configure.ac` and `Makefile.am` in libsigrok |
+| `src/hardware/labnation-smartscope/api.c` | Driver API entry points (scan, open, close, config, acquire) |
+| `src/hardware/labnation-smartscope/protocol.c` | USB I/O, command encoding, FPGA init, acquisition loop |
+| `src/hardware/labnation-smartscope/protocol.h` | Constants, enums, structs, function prototypes |
+| `src/hardware/labnation-smartscope/README` | Driver-specific usage notes and gotchas |
+| `src/hardware/labnation-smartscope/Makefile.am.patch` | Lines to add to libsigrok's `Makefile.am` |
+| `src/hardware/labnation-smartscope/configure.ac.patch` | Line to add to libsigrok's `configure.ac` |
+| `src/hardware/labnation-smartscope/drivers.c.patch` | Lines to add to libsigrok's `src/drivers.c` |
 | `PROTOCOL.md` | Reverse-engineered USB protocol reference |
 | `PLAN.md` | Phase-by-phase implementation plan |
 | `HANDOVER.md` | Session handover document (research artefacts) |
@@ -37,8 +42,12 @@ driver — until now.
   n = 0 … 9)
 - **V/div** — 8 ranges from 10 mV/div to 2 V/div via hardware divider/multiplier
 - **Coupling** — AC / DC per channel
+- **Hardware trigger** — edge trigger (rising / falling / either) on CH1, CH2, or
+  external; configurable level; auto / normal / single acquisition modes via
+  `SR_CONF_TRIGGER_SOURCE`, `SR_CONF_TRIGGER_SLOPE`, `SR_CONF_TRIGGER_LEVEL`
 - **sigrok config keys** — `SR_CONF_SAMPLERATE`, `SR_CONF_VDIV`, `SR_CONF_COUPLING`,
-  `SR_CONF_LIMIT_SAMPLES`, `SR_CONF_CONN`
+  `SR_CONF_LIMIT_SAMPLES`, `SR_CONF_CONN`, `SR_CONF_TRIGGER_SOURCE`,
+  `SR_CONF_TRIGGER_SLOPE`, `SR_CONF_TRIGGER_LEVEL`
 
 ---
 
@@ -75,15 +84,31 @@ cd libsigrok
 Copy the driver source files into place:
 
 ```bash
-cp -r /path/to/this-repo/labnation-smartscope \
+cp -r /path/to/this-repo/src/hardware/labnation-smartscope \
       src/hardware/labnation-smartscope
 ```
 
-Apply the build system patch:
+Apply the build system changes. Each `.patch` file in the driver directory
+contains the exact lines to add (they are annotated text files, not unified
+diffs). The three changes needed are:
 
-```bash
-git apply /path/to/this-repo/build-system.patch
+**`configure.ac`** — add one `SR_DRIVER()` line in alphabetical order:
+```m4
+SR_DRIVER([LabNation SmartScope], [labnation-smartscope], [libusb])
 ```
+
+**`Makefile.am`** — add a source block in alphabetical order:
+```makefile
+if HW_LABNATION_SMARTSCOPE
+libsigrok_la_SOURCES += \
+    src/hardware/labnation-smartscope/protocol.h \
+    src/hardware/labnation-smartscope/protocol.c \
+    src/hardware/labnation-smartscope/api.c
+endif
+```
+
+The `src/drivers.c` change is **not required** — the driver uses
+`SR_REGISTER_DEV_DRIVER()` which self-registers via a linker section.
 
 ### 3. Install FPGA firmware
 
@@ -215,19 +240,30 @@ sudo usermod -aG plugdev $USER
 
 - **AWG not supported** — the arbitrary waveform generator output is not yet
   exposed through the sigrok output model. Planned for a future phase.
-- **Trigger modes** — the driver always issues `FORCE_TRIGGER` for continuous
-  data flow and does not yet expose `SR_CONF_TRIGGER_SOURCE`,
-  `SR_CONF_TRIGGER_SLOPE`, or `SR_CONF_TRIGGER_LEVEL`. This is a driver
-  limitation: sigrok's framework fully supports hardware trigger configuration
-  (as used by e.g. `hantek-dso` and `rigol-ds`), and the SmartScope FPGA
-  has the necessary registers. Implementing edge/level/single-shot triggering
-  is a planned improvement.
-- **V/div mapping** — the 9 hardware gain combinations are mapped to 8 discrete
-  V/div steps. The `mul=1.1` multiplier at `div=1` is collapsed with the
-  `mul=2` entry for UI simplicity.
+- **No `SR_CONF_TRIGGER_MODE`** — sigrok does not have a standard key for
+  auto / normal / single acquisition mode selection. Auto mode (with
+  `FORCE_TRIGGER` fallback) is the default; normal and single modes can be
+  set internally but are not yet exposed as a config key.
+- **V/div mapping** — the 9 hardware gain combinations (3 dividers × 3
+  multipliers) are mapped to 8 discrete V/div steps. The lowest-gain
+  `mul=1.1` / `div=1` combination is omitted for a cleaner UI range.
 - **Firmware redistribution** — the FPGA bitstream files ship in the LabNation
   DeviceInterface repository under GPLv3. Confirm the licence terms before
   redistributing packaged firmware.
+
+---
+
+## Tested
+
+Verified against real hardware (S/N `024460CDA12`):
+
+| Test | Result |
+|------|--------|
+| `--scan` | Device detected with 10 channels (CH1, CH2, D0–D7) |
+| `--show` | All config options listed; samplerates, trigger, V/div, coupling |
+| Analog at 10 MHz, 2 ch | Calibrated voltage data on both channels |
+| Analog at 100 MHz, 1 ch | Working |
+| Logic analyser, 8 ch | D0–D7 data at 100 MHz |
 
 ---
 
