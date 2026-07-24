@@ -94,6 +94,10 @@ static const int vdiv_to_divmul[][2] = {
 
 static const char *coupling_opts[] = { "AC", "DC" };
 
+static const uint64_t probe_factors[] = {
+	1, 2, 5, 10, 20, 50, 100, 200, 500, 1000,
+};
+
 /* Trigger source strings; order matches enum trig_source */
 static const char *trigger_sources[] = { "CH1", "CH2", "EXT" };
 
@@ -121,8 +125,9 @@ static const uint32_t devopts[] = {
 };
 
 static const uint32_t devopts_cg[] = {
-	SR_CONF_VDIV    | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
-	SR_CONF_COUPLING | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
+	SR_CONF_VDIV         | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
+	SR_CONF_COUPLING     | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
+	SR_CONF_PROBE_FACTOR | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
 };
 
 static const char *analog_channel_names[] = { "CH1", "CH2" };
@@ -185,10 +190,11 @@ static struct sr_dev_inst *smartscope_dev_new(void)
 	devc->trigger_acq_mode = ACQ_MODE_AUTO;
 
 	for (int i = 0; i < NUM_ANALOG_CHANNELS; i++) {
-		devc->div_idx[i]    = 0;
-		devc->mul_idx[i]    = 0;
+		devc->div_idx[i]     = 0;
+		devc->mul_idx[i]     = 0;
 		devc->dc_coupling[i] = TRUE;
-		devc->yoffset[i]    = 127;
+		devc->yoffset[i]     = 127;
+		devc->probe_factor[i] = 1;
 	}
 	devc->adc_timing_value = 24;
 	devc->la_enabled = FALSE;
@@ -487,6 +493,9 @@ static int config_get(uint32_t key, GVariant **data,
 			*data = g_variant_new_string(
 					devc->dc_coupling[ch_idx] ? "DC" : "AC");
 			break;
+		case SR_CONF_PROBE_FACTOR:
+			*data = g_variant_new_uint64(devc->probe_factor[ch_idx]);
+			break;
 		default:
 			return SR_ERR_NA;
 		}
@@ -569,6 +578,13 @@ static int config_set(uint32_t key, GVariant *data,
 					ch_idx,
 					idx == 1 ? TRUE : FALSE);
 		}
+		case SR_CONF_PROBE_FACTOR: {
+			int idx = std_u64_idx(data, ARRAY_AND_SIZE(probe_factors));
+			if (idx < 0)
+				return SR_ERR_ARG;
+			devc->probe_factor[ch_idx] = probe_factors[idx];
+			return SR_OK;
+		}
 		default:
 			return SR_ERR_NA;
 		}
@@ -614,6 +630,9 @@ static int config_list(uint32_t key, GVariant **data,
 		case SR_CONF_COUPLING:
 			*data = g_variant_new_strv(coupling_opts,
 					G_N_ELEMENTS(coupling_opts));
+			break;
+		case SR_CONF_PROBE_FACTOR:
+			*data = std_gvar_array_u64(ARRAY_AND_SIZE(probe_factors));
 			break;
 		default:
 			return SR_ERR_NA;

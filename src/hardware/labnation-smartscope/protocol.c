@@ -1532,9 +1532,10 @@ got_header:
 			}
 		}
 		if (ch_a_list) {
+			float pf_a = (float)devc->probe_factor[0];
 			for (int i = 0; i < n_samples; i++)
 				ch_data[i] = raw_to_voltage(data_buf[i * 2 + 0],
-						h_cha_off, coeff_a);
+						h_cha_off, coeff_a) * pf_a;
 			analog.meaning->channels = ch_a_list;
 			analog.data = ch_data;
 			sr_session_send(sdi, &packet);
@@ -1554,9 +1555,10 @@ got_header:
 			}
 		}
 		if (ch_b_list) {
+			float pf_b = (float)devc->probe_factor[1];
 			for (int i = 0; i < n_samples; i++)
 				ch_data[i] = raw_to_voltage(data_buf[i * 2 + 1],
-						h_chb_off, coeff_b);
+						h_chb_off, coeff_b) * pf_b;
 			analog.meaning->channels = ch_b_list;
 			analog.data = ch_data;
 			sr_session_send(sdi, &packet);

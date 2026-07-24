@@ -298,6 +298,9 @@ struct dev_context {
 	int      stale_acqid;  /* acqid to discard before priming (-1 = none) */
 	int      cur_acqid;    /* acqid we are currently accepting */
 
+	/* Probe attenuation factor per channel (1, 2, 5, 10, …) */
+	uint64_t probe_factor[NUM_ANALOG_CHANNELS];
+
 	/* Input decimation index (samplerate = 100e6 / 2^n) */
 	uint8_t decimation;
 
