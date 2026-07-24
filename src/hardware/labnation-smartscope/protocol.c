@@ -338,14 +338,13 @@ SR_PRIV int smartscope_flash_rom_read(const struct sr_dev_inst *sdi,
 SR_PRIV int smartscope_flush_ep1(const struct sr_dev_inst *sdi)
 {
 	struct sr_usb_dev_inst *usb = sdi->conn;
-	uint8_t dummy[64];
+	uint8_t dummy[4096];
 	int transferred;
 
-	/* Drain up to a few packets; ignore errors/timeouts */
-	for (int i = 0; i < 4; i++) {
-		libusb_bulk_transfer(usb->devhdl, EP_DATA_IN,
-				dummy, sizeof(dummy), &transferred, 100);
-	}
+	/* Drain until we get a timeout (no more data) */
+	while (libusb_bulk_transfer(usb->devhdl, EP_DATA_IN,
+			dummy, sizeof(dummy), &transferred, 100) == 0)
+		;
 	return SR_OK;
 }
 
@@ -560,6 +559,7 @@ SR_PRIV int smartscope_configure_adc(const struct sr_dev_inst *sdi,
 
 	ret = smartscope_write_adc_spi(sdi, ADC_SOFT_RESET, 90);
 	if (ret != SR_OK) return ret;
+	g_usleep(1000); /* allow the ADC soft reset to complete */
 	ret = smartscope_write_adc_spi(sdi, ADC_POWER_MANAGEMENT, 4);
 	if (ret != SR_OK) return ret;
 	ret = smartscope_write_adc_spi(sdi, ADC_OUTPUT_PWR_MNGMNT, 0);
@@ -969,16 +969,17 @@ SR_PRIV int smartscope_init_hardware(struct sr_dev_inst *sdi)
 		return ret;
 	}
 
-	/* Step 10: Set default vertical range (±1V) and DC coupling */
+	/* Step 10: Set default vertical range (2 V/div, widest) and DC coupling */
 	for (int ch = 0; ch < NUM_ANALOG_CHANNELS; ch++) {
-		devc->div_idx[ch] = 0;  /* divider 1 */
+		devc->div_idx[ch] = 2;  /* divider 36 */
 		devc->mul_idx[ch] = 0;  /* multiplier 1.1 */
 		devc->dc_coupling[ch] = TRUE;
 		devc->yoffset[ch] = 127; /* midscale */
 	}
-	ret = smartscope_set_vdiv(sdi, 0, 0, 0);
+	/* smartscope_set_vdiv also computes and writes the correct yoffset byte */
+	ret = smartscope_set_vdiv(sdi, 0, 2, 0);
 	if (ret != SR_OK) return ret;
-	ret = smartscope_set_vdiv(sdi, 1, 0, 0);
+	ret = smartscope_set_vdiv(sdi, 1, 2, 0);
 	if (ret != SR_OK) return ret;
 	ret = smartscope_set_coupling(sdi, 0, TRUE);
 	if (ret != SR_OK) return ret;
@@ -1009,11 +1010,37 @@ SR_PRIV int smartscope_init_hardware(struct sr_dev_inst *sdi)
 	/* Set default viewport (VIEW_BURSTS log2 of viewport bursts) */
 	/* 2048 samples / 64 bytes_per_burst × 2 bytes_per_sample = 64 bursts → log2=6 */
 	ret = smartscope_write_fpga_reg(sdi, REG_VIEW_BURSTS, 6);
-	if (ret != SR_OK) return ret;
+	if (ret != SR_OK)
+		return ret;
+	/*
+	 * VIEW_DECIMATION: with a 512K-sample acquisition (depth reg = 8) and a
+	 * 2048-sample viewport, the whole acquisition is shown when the viewport
+	 * decimates by acq_depth/viewport_samples = 512K/2048 = 256 = 2^8.
+	 * The reference (SetViewPort(0,10e-3)) computes this same value.  Reading
+	 * with decimation 0 only shows the first 2048 raw samples, which land in
+	 * the pre-trigger fill region and read as flat midscale (0x80).
+	 */
+	ret = smartscope_write_fpga_reg(sdi, REG_VIEW_DECIMATION, 8);
+	if (ret != SR_OK)
+		return ret;
 
 	/* Step 14: CommitSettings */
 	ret = smartscope_commit_settings(sdi);
-	if (ret != SR_OK) return ret;
+	if (ret != SR_OK)
+		return ret;
+
+	/*
+	 * Step 15: Reconfigure ADC after CommitSettings (matches reference
+	 * Configure() → ConfigureAdc()).
+	 *
+	 * IMPORTANT: the reference ConfigureAdc() hardcodes DATA_CLK_TIMING = 24
+	 * (0x18 → DCLKTIME=3, DTIME=0), NOT a swept 0..7 value.  Our ramp-sweep
+	 * calibration picks a value that makes the *digital* ramp pass, but the
+	 * *analog* sample capture needs the reference's timing.  Use 24.
+	 */
+	ret = smartscope_configure_adc(sdi, 24);
+	if (ret != SR_OK)
+		return ret;
 
 	sr_dbg("Hardware initialization complete.");
 	return SR_OK;
@@ -1041,10 +1068,28 @@ static int update_divmul(const struct sr_dev_inst *sdi)
 	return smartscope_write_fpga_reg(sdi, REG_DIVIDER_MULTIPLIER, val);
 }
 
+/*
+ * Compute the yoffset DAC byte that centres 0V in the ADC window for the
+ * given calibration coefficients.  From the reference SetYOffset:
+ *   yoffset_byte = -(c[0] * 127 + c[2]) / c[1]
+ * i.e. the byte that makes raw=127 map to exactly 0V.
+ */
+static uint8_t yoffset_for_zero(const float *coeff)
+{
+	if (coeff[1] == 0.0f)
+		return 127;
+	float y = -(coeff[0] * 127.0f + coeff[2]) / coeff[1];
+	if (y < 0.0f)   return 0;
+	if (y > 255.0f) return 255;
+	return (uint8_t)(y + 0.5f);
+}
+
 SR_PRIV int smartscope_set_vdiv(struct sr_dev_inst *sdi, int ch,
 		int div_idx, int mul_idx)
 {
 	struct dev_context *devc = sdi->priv;
+	enum fpga_reg yoff_reg;
+	int ret;
 
 	if (ch < 0 || ch >= NUM_ANALOG_CHANNELS)
 		return SR_ERR_ARG;
@@ -1056,7 +1101,16 @@ SR_PRIV int smartscope_set_vdiv(struct sr_dev_inst *sdi, int ch,
 	devc->div_idx[ch] = div_idx;
 	devc->mul_idx[ch] = mul_idx;
 
-	return update_divmul(sdi);
+	/* Recompute the yoffset byte so that 0V maps to ADC midscale */
+	const float *coeff = devc->cal_coeff[ch][div_idx][mul_idx];
+	devc->yoffset[ch] = yoffset_for_zero(coeff);
+	yoff_reg = (ch == 0) ? REG_CHA_YOFFSET_VOLTAGE : REG_CHB_YOFFSET_VOLTAGE;
+
+	ret = update_divmul(sdi);
+	if (ret != SR_OK)
+		return ret;
+	return smartscope_write_fpga_reg(sdi, yoff_reg, devc->yoffset[ch]);
+	/* Caller is responsible for calling smartscope_commit_settings() */
 }
 
 SR_PRIV int smartscope_set_coupling(struct sr_dev_inst *sdi, int ch,
@@ -1259,6 +1313,7 @@ SR_PRIV int smartscope_receive_data(int fd, int revents, void *cb_data)
 	tv.tv_usec = 0;
 	libusb_handle_events_timeout(drvc->sr_ctx->libusb_ctx, &tv);
 
+
 	if (devc->state == ACQ_STOPPING) {
 		sr_dbg("Stopping acquisition.");
 		smartscope_acq_stop(sdi);
@@ -1279,12 +1334,21 @@ SR_PRIV int smartscope_receive_data(int fd, int revents, void *cb_data)
 		return TRUE;
 	}
 
-	/* Validate magic bytes */
+	/* Validate magic bytes — if wrong, keep reading 64-byte chunks until
+	 * we find the 'L','N' magic or time out. */
 	if (header[0] != HEADER_MAGIC_0 || header[1] != HEADER_MAGIC_1) {
-		sr_dbg("Bad header magic, discarding.");
-		smartscope_flush_ep1(sdi);
+		sr_dbg("Bad header magic: %02x %02x, resyncing.", header[0], header[1]);
+		for (int sync = 0; sync < 128; sync++) {
+			ret = libusb_bulk_transfer(usb->devhdl, EP_DATA_IN,
+					header, HEADER_SIZE, &transferred, 100);
+			if (ret < 0 || transferred != HEADER_SIZE)
+				return TRUE; /* timed out — nothing to sync to */
+			if (header[0] == HEADER_MAGIC_0 && header[1] == HEADER_MAGIC_1)
+				goto got_header;
+		}
 		return TRUE;
 	}
+got_header:
 
 	flags  = header[10];
 	bpb    = header[3];
@@ -1310,11 +1374,14 @@ SR_PRIV int smartscope_receive_data(int fd, int revents, void *cb_data)
 	}
 
 	/*
-	 * NORMAL/SINGLE: if the FPGA is still in pre-trigger state, drain
-	 * any zero-burst packet and keep waiting without forcing.
+	 * If the FPGA is still armed / awaiting trigger, the data buffer
+	 * contains pre-trigger fill (all midscale 0x80) — discard it.
+	 * In AUTO mode, issue a FORCE_TRIGGER so we get real data promptly.
+	 * In NORMAL/SINGLE mode, just keep polling.
 	 */
-	if (!in_auto && (flags & (HDR_FLAG_AWAITING_TRIGGER | HDR_FLAG_ARMED))) {
-		/* No data burst follows these status-only headers */
+	if (flags & (HDR_FLAG_AWAITING_TRIGGER | HDR_FLAG_ARMED)) {
+		if (in_auto)
+			smartscope_write_strobe(sdi, STR_FORCE_TRIGGER, TRUE);
 		return TRUE;
 	}
 
@@ -1366,15 +1433,55 @@ SR_PRIV int smartscope_receive_data(int fd, int revents, void *cb_data)
 		return TRUE;
 	}
 
+	/*
+	 * Fresh-acquisition gating.
+	 *
+	 * When we start, the EP1 pipe still holds a stale packet left over from
+	 * the init-time ADC calibration.  Its acquisition_id (header byte 11) is
+	 * whatever the calibration run used.  We must not present that stale data
+	 * to the session.
+	 *
+	 * Strategy: the first packet we see defines the "stale" id.  We keep
+	 * discarding packets carrying that id (re-forcing a trigger in AUTO so a
+	 * new acquisition is produced) until a DIFFERENT id shows up.  That new id
+	 * is our first genuinely fresh frame; from then on we accept everything.
+	 */
+	uint8_t acqid = header[11];
+	if (!devc->acq_primed) {
+		if (devc->stale_acqid < 0) {
+			/* First packet after start — treat its id as stale. */
+			devc->stale_acqid = acqid;
+			sr_dbg("Priming: stale acqid = %u, discarding.", acqid);
+			g_free(data_buf);
+			if (in_auto)
+				smartscope_write_strobe(sdi, STR_FORCE_TRIGGER, TRUE);
+			return TRUE;
+		}
+		if (acqid == (uint8_t)devc->stale_acqid) {
+			/* Still the same stale acquisition — discard and re-trigger. */
+			g_free(data_buf);
+			if (in_auto)
+				smartscope_write_strobe(sdi, STR_FORCE_TRIGGER, TRUE);
+			return TRUE;
+		}
+		/* A new acquisition id — we are now locked onto fresh data. */
+		devc->acq_primed = TRUE;
+		devc->cur_acqid = acqid;
+		sr_dbg("Primed on fresh acqid = %u.", acqid);
+	}
+
 	/* --- Read acquisition settings from header register snapshot --- */
-	uint8_t h_divmul  = header[HDR_REG_OFFSET + 8]; /* REG_DIVIDER_MULTIPLIER */
-	uint8_t h_cha_off = header[HDR_REG_OFFSET + 6]; /* REG_CHA_YOFFSET_VOLTAGE */
-	uint8_t h_chb_off = header[HDR_REG_OFFSET + 7]; /* REG_CHB_YOFFSET_VOLTAGE */
+	uint8_t h_divmul  = header[HDR_REG_OFFSET + 8]; /* snapshot byte 8 = DIVIDER_MULTIPLIER */
+	uint8_t h_cha_off = header[HDR_REG_OFFSET + 6]; /* snapshot byte 6 = CHA_YOFFSET_VOLTAGE */
+	uint8_t h_chb_off = header[HDR_REG_OFFSET + 7]; /* snapshot byte 7 = CHB_YOFFSET_VOLTAGE */
+
 
 	int div_idx_a  = (h_divmul >> 0) & 0x3;
 	int mul_idx_a  = (h_divmul >> 2) & 0x3;
 	int div_idx_b  = (h_divmul >> 4) & 0x3;
 	int mul_idx_b  = (h_divmul >> 6) & 0x3;
+
+
 
 	/* Clamp indices to valid range */
 	div_idx_a = MIN(div_idx_a, N_DIVIDERS - 1);

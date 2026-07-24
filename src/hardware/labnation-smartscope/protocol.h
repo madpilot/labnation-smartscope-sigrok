@@ -287,6 +287,16 @@ struct dev_context {
 	uint64_t limit_samples;
 	uint64_t samples_sent;
 	gboolean roll_mode;    /* TRUE = continuous roll; no sample limit applied */
+	/*
+	 * acquisition_id tracking.  The FPGA stamps each acquisition with an id
+	 * (header byte 11).  At start we record the id of whatever stale packet
+	 * is sitting in the pipe (acq_primed = FALSE) and discard every packet
+	 * carrying that id, until a NEW id appears — that is the first genuinely
+	 * fresh acquisition triggered by our ACQ_START.
+	 */
+	gboolean acq_primed;   /* TRUE once we have locked onto a fresh acqid */
+	int      stale_acqid;  /* acqid to discard before priming (-1 = none) */
+	int      cur_acqid;    /* acqid we are currently accepting */
 
 	/* Input decimation index (samplerate = 100e6 / 2^n) */
 	uint8_t decimation;

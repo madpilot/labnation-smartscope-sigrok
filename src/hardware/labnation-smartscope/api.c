@@ -54,31 +54,41 @@ static const uint64_t samplerates[] = {
  *   div=36, mul=3    → ~108 mV range  ≈ 10.8 mV/div
  * We expose these as rational V/div pairs (Vrange/10 per div).
  */
+/*
+ * V/div table (widest range first).
+ *
+ * Hardware: divider {1,6,36} attenuates the input; multiplier {1.1,2,3}
+ * amplifies the signal into the ADC.  Larger divider + smaller multiplier =
+ * wider input range.  The calibration coefficients confirm:
+ *   di=2 (÷36), mi=0 (×1.1)  →  c0≈0.187 V/count  (widest, ~2 V/div)
+ *   di=0 (÷1),  mi=2 (×3)    →  c0≈0.002 V/count  (narrowest, ~5 mV/div)
+ */
 static const uint64_t vdivs[][2] = {
-	/* mV/div as { numerator_mV, denominator } */
-	{ 10,   1000 }, /* 10 mV — div=36, mul=3 */
-	{ 20,   1000 }, /* 20 mV — div=36, mul=2 */
-	{ 50,   1000 }, /* 50 mV — div=6, mul=1.1 */
-	{ 100,  1000 }, /* 100 mV — div=6, mul=2 */
-	{ 200,  1000 }, /* 200 mV — div=6, mul=3 */
-	{ 500,  1000 }, /* 500 mV — div=1, mul=1.1 */
-	{ 1,    1    }, /* 1 V   — div=1, mul=2 */
-	{ 2,    1    }, /* 2 V   — div=1, mul=3 */
+	/* { numerator, denominator } */
+	{ 2,    1    }, /* 2 V   — div=36, mul=1.1 */
+	{ 1,    1    }, /* 1 V   — div=36, mul=2   */
+	{ 500,  1000 }, /* 500 mV — div=36, mul=3  */
+	{ 200,  1000 }, /* 200 mV — div=6,  mul=1.1 */
+	{ 100,  1000 }, /* 100 mV — div=6,  mul=2  */
+	{ 50,   1000 }, /* 50 mV  — div=6,  mul=3  */
+	{ 20,   1000 }, /* 20 mV  — div=1,  mul=1.1 */
+	{ 10,   1000 }, /* 10 mV  — div=1,  mul=2  */
 };
 
 /*
  * Map from vdivs index to (div_idx, mul_idx).
- * Ordered to match the vdivs table above.
+ * div_idx: 0=÷1, 1=÷6, 2=÷36
+ * mul_idx: 0=×1.1, 1=×2, 2=×3
  */
 static const int vdiv_to_divmul[][2] = {
-	{ 2, 2 }, /* div=36, mul=3 */
-	{ 2, 1 }, /* div=36, mul=2 */
-	{ 1, 0 }, /* div=6, mul=1.1 */
-	{ 1, 1 }, /* div=6, mul=2 */
-	{ 1, 2 }, /* div=6, mul=3 */
-	{ 0, 0 }, /* div=1, mul=1.1 */
-	{ 0, 1 }, /* div=1, mul=2 */
-	{ 0, 2 }, /* div=1, mul=3 */
+	{ 2, 0 }, /* div=36, mul=1.1 — widest */
+	{ 2, 1 }, /* div=36, mul=2   */
+	{ 2, 2 }, /* div=36, mul=3   */
+	{ 1, 0 }, /* div=6,  mul=1.1 */
+	{ 1, 1 }, /* div=6,  mul=2   */
+	{ 1, 2 }, /* div=6,  mul=3   */
+	{ 0, 0 }, /* div=1,  mul=1.1 */
+	{ 0, 1 }, /* div=1,  mul=2   — narrowest listed */
 };
 #define N_VDIVS G_N_ELEMENTS(vdivs)
 
@@ -126,7 +136,7 @@ static int divmul_to_vdiv_idx(int di, int mi)
 		if (vdiv_to_divmul[i][0] == di && vdiv_to_divmul[i][1] == mi)
 			return (int)i;
 	}
-	return 5; /* default: 500 mV/div */
+	return 0; /* default: 2 V/div (widest) */
 }
 
 /* --------------------------------------------------------------------------
@@ -627,6 +637,11 @@ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 	devc->samples_sent = 0;
 	devc->state = ACQ_RUNNING;
 
+	/* Fresh-acquisition tracking: we have not yet locked onto a real acqid */
+	devc->acq_primed = FALSE;
+	devc->stale_acqid = -1;
+	devc->cur_acqid = -1;
+
 	/*
 	 * Roll (continuous) mode: engage when no sample limit is set.
 	 * The FPGA STR_ROLL strobe enables the hardware scroll buffer;
@@ -658,8 +673,29 @@ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 	if (ret != SR_OK)
 		return ret;
 
+	/*
+	 * Re-assert the analog front-end enables.  The init-time ADC calibration
+	 * issues ACQ_STOP and several commits; make sure the essential enables are
+	 * still on before we start a real acquisition (mirrors reference
+	 * EnableEssentials(true) at the top of Configure()).
+	 */
+	smartscope_write_strobe((struct sr_dev_inst *)sdi, STR_ENABLE_ADC, TRUE);
+	smartscope_write_strobe((struct sr_dev_inst *)sdi, STR_ENABLE_RAM, TRUE);
+	smartscope_write_strobe((struct sr_dev_inst *)sdi, STR_ENABLE_NEG, TRUE);
+	smartscope_write_strobe((struct sr_dev_inst *)sdi, STR_SCOPE_ENABLE, TRUE);
+
 	/* Write all trigger and acquisition-mode settings to hardware */
 	ret = smartscope_apply_trigger((struct sr_dev_inst *)sdi);
+	if (ret != SR_OK)
+		return ret;
+
+	/*
+	 * Tell the FPGA to emit viewport (partial) packets continuously, then
+	 * commit.  VIEW_SEND_PARTIAL is an acquisition strobe, so committing it
+	 * toggles SCOPE_UPDATE and starts a fresh acquisition run.
+	 */
+	ret = smartscope_write_strobe((struct sr_dev_inst *)sdi,
+	                              STR_VIEW_SEND_PARTIAL, TRUE);
 	if (ret != SR_OK)
 		return ret;
 
@@ -667,13 +703,21 @@ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 	if (ret != SR_OK)
 		return ret;
 
+	/*
+	 * Drain whatever stale packet(s) are sitting in the EP1 pipe from the
+	 * init-time ADC calibration.  We cannot fully empty it while the FPGA is
+	 * streaming, so receive_data additionally discards packets carrying the
+	 * pre-existing acquisition_id (see acq_primed / stale_acqid handling).
+	 */
+	smartscope_flush_ep1(sdi);
+
 	std_session_send_df_header(sdi);
 
 	/* Register USB event source */
 	usb_source_add(sdi->session, drvc->sr_ctx, TICK_MS,
 			smartscope_receive_data, (void *)sdi);
 
-	/* Start acquisition */
+	/* Start a fresh acquisition */
 	return smartscope_acq_start((struct sr_dev_inst *)sdi);
 }
 
