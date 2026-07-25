@@ -1471,9 +1471,32 @@ got_header:
 	}
 
 	/* --- Read acquisition settings from header register snapshot --- */
-	uint8_t h_divmul  = header[HDR_REG_OFFSET + 8]; /* snapshot byte 8 = DIVIDER_MULTIPLIER */
-	uint8_t h_cha_off = header[HDR_REG_OFFSET + 6]; /* snapshot byte 6 = CHA_YOFFSET_VOLTAGE */
-	uint8_t h_chb_off = header[HDR_REG_OFFSET + 7]; /* snapshot byte 7 = CHB_YOFFSET_VOLTAGE */
+	uint8_t h_divmul  = header[HDR_REG_OFFSET + 8];  /* snapshot byte 8 = DIVIDER_MULTIPLIER */
+	uint8_t h_cha_off = header[HDR_REG_OFFSET + 6];  /* snapshot byte 6 = CHA_YOFFSET_VOLTAGE */
+	uint8_t h_chb_off = header[HDR_REG_OFFSET + 7];  /* snapshot byte 7 = CHB_YOFFSET_VOLTAGE */
+	uint8_t h_input_dec = header[HDR_REG_OFFSET + 9]; /* snapshot byte 9 = INPUT_DECIMATION */
+	uint8_t h_view_dec  = header[HDR_REG_OFFSET + 22]; /* snapshot byte 22 = VIEW_DECIMATION */
+
+	/*
+	 * Tell sigrok the effective viewport sample rate.
+	 *
+	 * The FPGA applies two decimation stages:
+	 *   INPUT_DECIMATION: acquisition rate = 100 MHz / 2^input_dec
+	 *   VIEW_DECIMATION:  viewport rate   = acquisition_rate / 2^view_dec
+	 *
+	 * The viewport data packets contain samples spaced at the viewport rate,
+	 * not the full acquisition rate.  sigrok needs this to compute the
+	 * correct time axis and frequency measurements.
+	 *
+	 * This mirrors DeviceInterface's:
+	 *   samplePeriod = BASE_SAMPLE_PERIOD * 2^(input_dec + view_dec)
+	 */
+	{
+		uint64_t viewport_samplerate =
+			100000000ULL >> (h_input_dec + h_view_dec);
+		sr_session_send_meta(sdi, SR_CONF_SAMPLERATE,
+				g_variant_new_uint64(viewport_samplerate));
+	}
 
 
 	int div_idx_a  = (h_divmul >> 0) & 0x3;
