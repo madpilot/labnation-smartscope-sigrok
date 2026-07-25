@@ -552,8 +552,7 @@ SR_PRIV int smartscope_read_calibration(struct sr_dev_inst *sdi)
  * ADC configuration via FPGA SPI bridge
  * -------------------------------------------------------------------------- */
 
-SR_PRIV int smartscope_configure_adc(const struct sr_dev_inst *sdi,
-		uint8_t timing_val)
+SR_PRIV int smartscope_configure_adc(const struct sr_dev_inst *sdi)
 {
 	int ret;
 
@@ -566,7 +565,7 @@ SR_PRIV int smartscope_configure_adc(const struct sr_dev_inst *sdi,
 	if (ret != SR_OK) return ret;
 	ret = smartscope_write_adc_spi(sdi, ADC_FORMAT_PATTERN, 16); /* offset binary */
 	if (ret != SR_OK) return ret;
-	ret = smartscope_write_adc_spi(sdi, ADC_DATA_CLK_TIMING, timing_val);
+	ret = smartscope_write_adc_spi(sdi, ADC_DATA_CLK_TIMING, 24);
 	if (ret != SR_OK) return ret;
 	ret = smartscope_write_adc_spi(sdi, ADC_CHA_TERMINATION, 0);
 	if (ret != SR_OK) return ret;
@@ -793,7 +792,7 @@ SR_PRIV int smartscope_calibrate_adc(struct sr_dev_inst *sdi)
 	 * After configure_adc, override FORMAT_PATTERN to ramp mode and wait
 	 * 50 ms for the ADC to stabilise before the first acquisition attempt.
 	 */
-	ret = smartscope_configure_adc(sdi, try_order[0]);
+	ret = smartscope_configure_adc(sdi);
 	if (ret != SR_OK) {
 		sr_warn("Initial ADC configure failed.");
 		return SR_ERR;
@@ -806,63 +805,44 @@ SR_PRIV int smartscope_calibrate_adc(struct sr_dev_inst *sdi)
 	if (ret != SR_OK) return ret;
 	g_usleep(50 * 1000); /* 50 ms for ADC to stabilise */
 
-	for (int t = 0; t < n_try && !found; t++) {
-		uint8_t tv = try_order[t];
-		sr_dbg("Trying ADC DATA_CLK_TIMING = %u.", tv);
-
-		if (t > 0) {
-			/*
-			 * For subsequent tries: just change DATA_CLK_TIMING directly
-			 * without a full SOFT_RESET, then keep ramp mode.
-			 */
-			ret = smartscope_write_adc_spi(sdi, ADC_DATA_CLK_TIMING, tv);
-			if (ret != SR_OK)
-				continue;
-			ret = smartscope_write_adc_spi(sdi, ADC_FORMAT_PATTERN, 80);
-			if (ret != SR_OK)
-				continue;
-			g_usleep(5 * 1000); /* short settle */
-		}
-
-		/* Start acquisition and force-trigger */
-		ret = smartscope_write_strobe(sdi, STR_ACQ_START, TRUE);
-		sr_dbg("ACQ_START write ret=%d.", ret);
-		if (ret != SR_OK) {
-			sr_dbg("ACQ_START failed, skipping.");
-			continue;
-		}
-		g_usleep(5 * 1000);
-		ret = smartscope_write_strobe(sdi, STR_FORCE_TRIGGER, TRUE);
-		sr_dbg("FORCE_TRIGGER write ret=%d.", ret);
-		if (ret != SR_OK) {
-			sr_dbg("FORCE_TRIGGER failed, skipping.");
-			continue;
-		}
-		sr_dbg("Starting %d-try ramp read loop.", 10);
-
-		for (int tries = 0; tries < 10; tries++) {
-			ret = test_adc_ramp_once(sdi);
-			if (ret == SR_OK) {
-				sr_info("ADC calibration passed with DATA_CLK_TIMING = %u.", tv);
-				devc->adc_timing_value = tv;
-				found = TRUE;
-				break;
-			}
-			if (ret == SR_ERR_IO) {
-				/* USB timeout — no data arrived, retrigger */
-				smartscope_write_strobe(sdi, STR_FORCE_TRIGGER, TRUE);
-				g_usleep(50 * 1000);
-			} else {
-				/* Got data but ramp failed — retrigger */
-				smartscope_write_strobe(sdi, STR_FORCE_TRIGGER, TRUE);
-				g_usleep(10 * 1000);
-			}
-		}
-
-		smartscope_write_strobe(sdi, STR_ACQ_STOP, TRUE);
-		smartscope_flush_ep1(sdi);
-		g_usleep(10 * 1000);
+	/* Start acquisition and force-trigger */
+	ret = smartscope_write_strobe(sdi, STR_ACQ_START, TRUE);
+	sr_dbg("ACQ_START write ret=%d.", ret);
+	if (ret != SR_OK) {
+		sr_dbg("ACQ_START failed, skipping.");
+		continue;
 	}
+	g_usleep(5 * 1000);
+	ret = smartscope_write_strobe(sdi, STR_FORCE_TRIGGER, TRUE);
+	sr_dbg("FORCE_TRIGGER write ret=%d.", ret);
+	if (ret != SR_OK) {
+		sr_dbg("FORCE_TRIGGER failed, skipping.");
+		continue;
+	}
+	sr_dbg("Starting %d-try ramp read loop.", 10);
+
+	for (int tries = 0; tries < 20; tries++) {
+		ret = test_adc_ramp_once(sdi);
+		if (ret == SR_OK) {
+			sr_info("ADC calibration passed with DATA_CLK_TIMING = %u.", tv);
+			devc->adc_timing_value = tv;
+			found = TRUE;
+			break;
+		}
+		if (ret == SR_ERR_IO) {
+			/* USB timeout — no data arrived, retrigger */
+			smartscope_write_strobe(sdi, STR_FORCE_TRIGGER, TRUE);
+			g_usleep(50 * 1000);
+		} else {
+			/* Got data but ramp failed — retrigger */
+			smartscope_write_strobe(sdi, STR_FORCE_TRIGGER, TRUE);
+			g_usleep(10 * 1000);
+		}
+	}
+
+	smartscope_write_strobe(sdi, STR_ACQ_STOP, TRUE);
+	smartscope_flush_ep1(sdi);
+	g_usleep(10 * 1000);
 
 	if (!found) {
 		sr_warn("ADC calibration failed for all timing values; continuing with default.");
@@ -870,7 +850,7 @@ SR_PRIV int smartscope_calibrate_adc(struct sr_dev_inst *sdi)
 	}
 
 	/* Restore normal acquisition mode and FORMAT_PATTERN */
-	ret = smartscope_configure_adc(sdi, devc->adc_timing_value);
+	ret = smartscope_configure_adc(sdi);
 	if (ret != SR_OK)
 		return ret;
 
@@ -963,7 +943,7 @@ SR_PRIV int smartscope_init_hardware(struct sr_dev_inst *sdi)
 	if (!valid)
 		init_timing = 24; /* use hardware default if ROM value is junk */
 
-	ret = smartscope_configure_adc(sdi, init_timing);
+	ret = smartscope_configure_adc(sdi);
 	if (ret != SR_OK) {
 		sr_err("ADC configuration failed.");
 		return ret;
@@ -1038,7 +1018,7 @@ SR_PRIV int smartscope_init_hardware(struct sr_dev_inst *sdi)
 	 * calibration picks a value that makes the *digital* ramp pass, but the
 	 * *analog* sample capture needs the reference's timing.  Use 24.
 	 */
-	ret = smartscope_configure_adc(sdi, 24);
+	ret = smartscope_configure_adc(sdi);
 	if (ret != SR_OK)
 		return ret;
 
