@@ -1555,19 +1555,29 @@ got_header:
 	gboolean la_ch = !!(strobe_snap & 0x10); /* bit 4 = LA_CHANNEL (0=ChA, 1=ChB) */
 
 	/*
+	 * Report the effective sample rate BEFORE sending data so sigrok
+	 * associates it with the correct packet.
+	 *
+	 * Overview:  100 MHz / 2^(acq_depth_reg + input_dec)
+	 * Viewport:  100 MHz / 2^(input_dec + view_dec)
+	 */
+	if (is_overview) {
+		uint64_t overview_samplerate =
+			100000000ULL >> (h_acq_depth + h_input_dec);
+		sr_session_send_meta(sdi, SR_CONF_SAMPLERATE,
+				g_variant_new_uint64(overview_samplerate));
+	} else {
+		uint8_t h_view_dec = header[HDR_REG_OFFSET + 22];
+		uint64_t viewport_samplerate =
+			100000000ULL >> (h_input_dec + h_view_dec);
+		sr_session_send_meta(sdi, SR_CONF_SAMPLERATE,
+				g_variant_new_uint64(viewport_samplerate));
+	}
+
+	/*
 	 * --- Send analog channel data ---
 	 *
-	 * Shared between overview and viewport paths.  The only difference is
-	 * the sample rate reported to sigrok:
-	 *
-	 *   Overview:  100 MHz / 2^(acq_depth_reg + input_dec)
-	 *              Matches DeviceInterface:
-	 *                overview_sample_period =
-	 *                  acquiredSamples / OVERVIEW_SAMPLES * acqSamplePeriod
-	 *                = (2048 * 2^acq_depth) / 2048 * (10ns * 2^input_dec)
-	 *                = 10ns * 2^(acq_depth + input_dec)
-	 *
-	 *   Viewport:  100 MHz / 2^(input_dec + view_dec)
+	 * Shared between overview and viewport paths.
 	 */
 	struct sr_datafeed_packet packet;
 	struct sr_datafeed_analog analog;
@@ -1658,29 +1668,6 @@ got_header:
 	}
 
 	g_free(data_buf);
-
-	/*
-	 * Report the effective sample rate to sigrok.
-	 *
-	 * Overview packets: each sample represents
-	 *   acquisition_depth / OVERVIEW_SAMPLES raw ADC samples,
-	 *   so the rate is 100 MHz / 2^(acq_depth_reg + input_dec).
-	 *
-	 * Viewport packets: the FPGA applies INPUT_DECIMATION then
-	 * VIEW_DECIMATION, so the rate is 100 MHz / 2^(input_dec + view_dec).
-	 */
-	if (is_overview) {
-		uint64_t overview_samplerate =
-			100000000ULL >> (h_acq_depth + h_input_dec);
-		sr_session_send_meta(sdi, SR_CONF_SAMPLERATE,
-				g_variant_new_uint64(overview_samplerate));
-	} else {
-		uint8_t h_view_dec = header[HDR_REG_OFFSET + 22];
-		uint64_t viewport_samplerate =
-			100000000ULL >> (h_input_dec + h_view_dec);
-		sr_session_send_meta(sdi, SR_CONF_SAMPLERATE,
-				g_variant_new_uint64(viewport_samplerate));
-	}
 
 	devc->samples_sent += n_samples;
 
