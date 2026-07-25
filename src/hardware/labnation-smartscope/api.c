@@ -41,38 +41,23 @@ static const uint64_t samplerates[] = {
 };
 
 /*
- * V/div settings (numerator/denominator in V).
- * Based on BASE_RANGE_V / divider × multiplier, picking representative values:
- *   div=1,  mul=1.1  → ~1.43 V range  ≈ 143 mV/div  (10 divs)
- *   div=1,  mul=2    → ~2.6 V range   ≈ 260 mV/div
- *   div=1,  mul=3    → ~3.9 V range   ≈ 390 mV/div
- *   div=6,  mul=1.1  → ~239 mV range  ≈ 23.9 mV/div
- *   div=6,  mul=2    → ~433 mV range  ≈ 43.3 mV/div
- *   div=6,  mul=3    → ~650 mV range  ≈ 65 mV/div
- *   div=36, mul=1.1  → ~39.8 mV range ≈ 4.0 mV/div
- *   div=36, mul=2    → ~72 mV range   ≈ 7.2 mV/div
- *   div=36, mul=3    → ~108 mV range  ≈ 10.8 mV/div
- * We expose these as rational V/div pairs (Vrange/10 per div).
- */
-/*
  * V/div table (widest range first).
  *
- * Hardware: divider {1,6,36} attenuates the input; multiplier {1.1,2,3}
- * amplifies the signal into the ADC.  Larger divider + smaller multiplier =
- * wider input range.  The calibration coefficients confirm:
- *   di=2 (÷36), mi=0 (×1.1)  →  c0≈0.187 V/count  (widest, ~2 V/div)
- *   di=0 (÷1),  mi=2 (×3)    →  c0≈0.002 V/count  (narrowest, ~5 mV/div)
+ * V/div = BASE_RANGE_V × div / (mul × 10) where 10 = vertical divisions.
+ * BASE_RANGE_V = 1.3 V (ADC p-p input range).
+ * dividers = {1, 6, 36}; multipliers = {1.1, 2, 3}.
  */
 static const uint64_t vdivs[][2] = {
-	/* { numerator, denominator } */
-	{ 2,    1    }, /* 2 V   — div=36, mul=1.1 */
-	{ 1,    1    }, /* 1 V   — div=36, mul=2   */
-	{ 500,  1000 }, /* 500 mV — div=36, mul=3  */
-	{ 200,  1000 }, /* 200 mV — div=6,  mul=1.1 */
-	{ 100,  1000 }, /* 100 mV — div=6,  mul=2  */
-	{ 50,   1000 }, /* 50 mV  — div=6,  mul=3  */
-	{ 20,   1000 }, /* 20 mV  — div=1,  mul=1.1 */
-	{ 10,   1000 }, /* 10 mV  — div=1,  mul=2  */
+	/* { numerator (mV), denominator (1000 = milli) } */
+	{ 4250, 1000 }, /* 4.25 V — div=36, mul=1.1  (widest) */
+	{ 2340, 1000 }, /* 2.34 V — div=36, mul=2    */
+	{ 1560, 1000 }, /* 1.56 V — div=36, mul=3    */
+	{  709, 1000 }, /* 709 mV — div=6,  mul=1.1  */
+	{  390, 1000 }, /* 390 mV — div=6,  mul=2    */
+	{  260, 1000 }, /* 260 mV — div=6,  mul=3    */
+	{  118, 1000 }, /* 118 mV — div=1,  mul=1.1  */
+	{   65, 1000 }, /*  65 mV — div=1,  mul=2    */
+	{   43, 1000 }, /*  43 mV — div=1,  mul=3    (narrowest) */
 };
 
 /*
@@ -88,7 +73,8 @@ static const int vdiv_to_divmul[][2] = {
 	{ 1, 1 }, /* div=6,  mul=2   */
 	{ 1, 2 }, /* div=6,  mul=3   */
 	{ 0, 0 }, /* div=1,  mul=1.1 */
-	{ 0, 1 }, /* div=1,  mul=2   — narrowest listed */
+	{ 0, 1 }, /* div=1,  mul=2   */
+	{ 0, 2 }, /* div=1,  mul=3   — narrowest */
 };
 #define N_VDIVS G_N_ELEMENTS(vdivs)
 
@@ -141,7 +127,7 @@ static int divmul_to_vdiv_idx(int di, int mi)
 		if (vdiv_to_divmul[i][0] == di && vdiv_to_divmul[i][1] == mi)
 			return (int)i;
 	}
-	return 0; /* default: 2 V/div (widest) */
+	return 0; /* default: widest V/div */
 }
 
 /* --------------------------------------------------------------------------
@@ -514,38 +500,44 @@ static int config_set(uint32_t key, GVariant *data,
 {
 	struct dev_context *devc = sdi->priv;
 
-	if (!cg) {
-		switch (key) {
-		case SR_CONF_SAMPLERATE:
-			return smartscope_set_samplerate(
-					(struct sr_dev_inst *)sdi,
-					g_variant_get_uint64(data));
-		case SR_CONF_LIMIT_SAMPLES:
-			devc->limit_samples = g_variant_get_uint64(data);
-			break;
-		case SR_CONF_TRIGGER_SOURCE: {
-			int idx = std_str_idx(data, ARRAY_AND_SIZE(trigger_sources));
-			if (idx < 0)
-				return SR_ERR_ARG;
-			devc->trigger_source = (enum trig_source)idx;
-			return smartscope_apply_trigger((struct sr_dev_inst *)sdi);
-		}
-		case SR_CONF_TRIGGER_SLOPE: {
-			int idx = std_str_idx(data, ARRAY_AND_SIZE(trigger_slopes));
-			if (idx < 0)
-				return SR_ERR_ARG;
-			devc->trigger_slope = (enum trig_slope)idx;
-			return smartscope_apply_trigger((struct sr_dev_inst *)sdi);
-		}
-		case SR_CONF_TRIGGER_LEVEL: {
-			double v = g_variant_get_double(data);
-			devc->trigger_level_v = v;
-			return smartscope_apply_trigger((struct sr_dev_inst *)sdi);
-		}
-		default:
-			return SR_ERR_NA;
-		}
-	} else {
+	/*
+	 * Device-level options: handle regardless of channel group.
+	 * sigrok-cli passes --config key=value with the active --channel-group
+	 * context, so these must not be gated behind the !cg check.
+	 */
+	switch (key) {
+	case SR_CONF_SAMPLERATE:
+		return smartscope_set_samplerate(
+				(struct sr_dev_inst *)sdi,
+				g_variant_get_uint64(data));
+	case SR_CONF_LIMIT_SAMPLES:
+		devc->limit_samples = g_variant_get_uint64(data);
+		return SR_OK;
+	case SR_CONF_TRIGGER_SOURCE: {
+		int idx = std_str_idx(data, ARRAY_AND_SIZE(trigger_sources));
+		if (idx < 0)
+			return SR_ERR_ARG;
+		devc->trigger_source = (enum trig_source)idx;
+		return smartscope_apply_trigger((struct sr_dev_inst *)sdi);
+	}
+	case SR_CONF_TRIGGER_SLOPE: {
+		int idx = std_str_idx(data, ARRAY_AND_SIZE(trigger_slopes));
+		if (idx < 0)
+			return SR_ERR_ARG;
+		devc->trigger_slope = (enum trig_slope)idx;
+		return smartscope_apply_trigger((struct sr_dev_inst *)sdi);
+	}
+	case SR_CONF_TRIGGER_LEVEL: {
+		double v = g_variant_get_double(data);
+		devc->trigger_level_v = v;
+		return smartscope_apply_trigger((struct sr_dev_inst *)sdi);
+	}
+	default:
+		break;
+	}
+
+	/* Channel-group-level options */
+	if (cg) {
 		int ch_idx;
 		if (sdi->channel_groups->data == cg)
 			ch_idx = 0;
@@ -588,6 +580,8 @@ static int config_set(uint32_t key, GVariant *data,
 		default:
 			return SR_ERR_NA;
 		}
+	} else {
+		return SR_ERR_NA;
 	}
 
 	return SR_OK;
@@ -621,9 +615,23 @@ static int config_list(uint32_t key, GVariant **data,
 		}
 	} else {
 		switch (key) {
-		case SR_CONF_DEVICE_OPTIONS:
-			*data = std_gvar_array_u32(ARRAY_AND_SIZE(devopts_cg));
+		case SR_CONF_DEVICE_OPTIONS: {
+			/*
+			 * Return both device-level and channel-group options
+			 * so that check_key() can validate device-level keys
+			 * (like samplerate) even when sigrok-cli passes a
+			 * --channel-group context for all --config options.
+			 */
+			uint32_t merged[ARRAY_SIZE(devopts) +
+					ARRAY_SIZE(devopts_cg)];
+			unsigned int n = 0;
+			for (unsigned int i = 0; i < ARRAY_SIZE(devopts); i++)
+				merged[n++] = devopts[i];
+			for (unsigned int i = 0; i < ARRAY_SIZE(devopts_cg); i++)
+				merged[n++] = devopts_cg[i];
+			*data = std_gvar_array_u32(merged, n);
 			break;
+		}
 		case SR_CONF_VDIV:
 			*data = std_gvar_tuple_array(vdivs, N_VDIVS);
 			break;

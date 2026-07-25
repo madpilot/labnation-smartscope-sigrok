@@ -560,19 +560,41 @@ SR_PRIV int smartscope_configure_adc(const struct sr_dev_inst *sdi,
 	ret = smartscope_write_adc_spi(sdi, ADC_SOFT_RESET, 90);
 	if (ret != SR_OK) return ret;
 	g_usleep(1000); /* allow the ADC soft reset to complete */
-	ret = smartscope_write_adc_spi(sdi, ADC_POWER_MANAGEMENT, 4);
+
+	/*
+	 * Match the reference DeviceInterface ConfigureAdc() commit order.
+	 *
+	 * The C# reference uses deferred Set() calls for all ADC registers
+	 * except SOFT_RESET (which is WriteImmediate).  When CommitSettings()
+	 * calls AdcMemory.Commit(), registers are written in address order:
+	 *   POWER_MANAGEMENT (0) → OUTPUT_FORMAT (1) → OUTPUT_PWR_MNGMNT (2)
+	 *   → DATA_CLK_TIMING (3) → CHA_TERMINATION (4) → FORMAT_PATTERN (6)
+	 *
+	 * POWER_MANAGEMENT is Set(4) then Set(3); deferred writes collapse
+	 * these to just value 3 (normal mode).  So the ADC is put into normal
+	 * mode BEFORE the other configuration registers are written.
+	 *
+	 * Our original code wrote POWER_MANAGEMENT=4 (standby) first, then
+	 * the config registers, then POWER_MANAGEMENT=3.  If the MAX19506
+	 * ignores register writes while in standby, the config registers
+	 * would silently fail, leaving stale values (e.g. FORMAT_PATTERN=80
+	 * from ramp-test calibration).  This produced ~900 mV of voltage
+	 * instability.
+	 *
+	 * Fix: write POWER_MANAGEMENT=3 (normal) first, then config, matching
+	 * the reference's effective commit order.
+	 */
+	ret = smartscope_write_adc_spi(sdi, ADC_POWER_MANAGEMENT, 3);
+	if (ret != SR_OK) return ret;
+	ret = smartscope_write_adc_spi(sdi, ADC_OUTPUT_FORMAT, 0x02); /* DDR on ChA */
 	if (ret != SR_OK) return ret;
 	ret = smartscope_write_adc_spi(sdi, ADC_OUTPUT_PWR_MNGMNT, 0);
-	if (ret != SR_OK) return ret;
-	ret = smartscope_write_adc_spi(sdi, ADC_FORMAT_PATTERN, 16); /* offset binary */
 	if (ret != SR_OK) return ret;
 	ret = smartscope_write_adc_spi(sdi, ADC_DATA_CLK_TIMING, timing_val);
 	if (ret != SR_OK) return ret;
 	ret = smartscope_write_adc_spi(sdi, ADC_CHA_TERMINATION, 0);
 	if (ret != SR_OK) return ret;
-	ret = smartscope_write_adc_spi(sdi, ADC_POWER_MANAGEMENT, 3);
-	if (ret != SR_OK) return ret;
-	ret = smartscope_write_adc_spi(sdi, ADC_OUTPUT_FORMAT, 0x02); /* DDR on ChA */
+	ret = smartscope_write_adc_spi(sdi, ADC_FORMAT_PATTERN, 16); /* offset binary */
 	return ret;
 }
 
@@ -1419,14 +1441,6 @@ got_header:
 		return TRUE;
 	}
 
-	/* Skip overview packets — drain and continue */
-	if (is_overview) {
-		g_free(data_buf);
-		if (in_auto)
-			smartscope_write_strobe(sdi, STR_FORCE_TRIGGER, TRUE);
-		return TRUE;
-	}
-
 	int n_samples = transferred / 2;
 	if (n_samples <= 0) {
 		g_free(data_buf);
@@ -1445,6 +1459,9 @@ got_header:
 	 * discarding packets carrying that id (re-forcing a trigger in AUTO so a
 	 * new acquisition is produced) until a DIFFERENT id shows up.  That new id
 	 * is our first genuinely fresh frame; from then on we accept everything.
+	 *
+	 * This runs for BOTH overview and viewport packets — they share the same
+	 * acquisition id.
 	 */
 	uint8_t acqid = header[11];
 	if (!devc->acq_primed) {
@@ -1470,43 +1487,23 @@ got_header:
 		sr_dbg("Primed on fresh acqid = %u.", acqid);
 	}
 
-	/* --- Read acquisition settings from header register snapshot --- */
-	uint8_t h_divmul  = header[HDR_REG_OFFSET + 8];  /* snapshot byte 8 = DIVIDER_MULTIPLIER */
-	uint8_t h_cha_off = header[HDR_REG_OFFSET + 6];  /* snapshot byte 6 = CHA_YOFFSET_VOLTAGE */
-	uint8_t h_chb_off = header[HDR_REG_OFFSET + 7];  /* snapshot byte 7 = CHB_YOFFSET_VOLTAGE */
-	uint8_t h_input_dec = header[HDR_REG_OFFSET + 9]; /* snapshot byte 9 = INPUT_DECIMATION */
-	uint8_t h_view_dec  = header[HDR_REG_OFFSET + 22]; /* snapshot byte 22 = VIEW_DECIMATION */
-
 	/*
-	 * Tell sigrok the effective viewport sample rate.
+	 * --- Read acquisition settings from header register snapshot ---
 	 *
-	 * The FPGA applies two decimation stages:
-	 *   INPUT_DECIMATION: acquisition rate = 100 MHz / 2^input_dec
-	 *   VIEW_DECIMATION:  viewport rate   = acquisition_rate / 2^view_dec
-	 *
-	 * The viewport data packets contain samples spaced at the viewport rate,
-	 * not the full acquisition rate.  sigrok needs this to compute the
-	 * correct time axis and frequency measurements.
-	 *
-	 * This mirrors DeviceInterface's:
-	 *   samplePeriod = BASE_SAMPLE_PERIOD * 2^(input_dec + view_dec)
+	 * Both overview and viewport packets carry the same 30-byte register
+	 * snapshot at header offset HDR_REG_OFFSET (15).
 	 */
-	{
-		uint64_t viewport_samplerate =
-			100000000ULL >> (h_input_dec + h_view_dec);
-		sr_session_send_meta(sdi, SR_CONF_SAMPLERATE,
-				g_variant_new_uint64(viewport_samplerate));
-	}
-
+	uint8_t h_divmul    = header[HDR_REG_OFFSET + 8];  /* DIVIDER_MULTIPLIER */
+	uint8_t h_cha_off   = header[HDR_REG_OFFSET + 6];  /* CHA_YOFFSET_VOLTAGE */
+	uint8_t h_chb_off   = header[HDR_REG_OFFSET + 7];  /* CHB_YOFFSET_VOLTAGE */
+	uint8_t h_input_dec = header[HDR_REG_OFFSET + 9];  /* INPUT_DECIMATION */
+	uint8_t h_acq_depth = header[HDR_REG_OFFSET + 21]; /* ACQUISITION_DEPTH */
 
 	int div_idx_a  = (h_divmul >> 0) & 0x3;
 	int mul_idx_a  = (h_divmul >> 2) & 0x3;
 	int div_idx_b  = (h_divmul >> 4) & 0x3;
 	int mul_idx_b  = (h_divmul >> 6) & 0x3;
 
-
-
-	/* Clamp indices to valid range */
 	div_idx_a = MIN(div_idx_a, N_DIVIDERS - 1);
 	mul_idx_a = MIN(mul_idx_a, N_MULTIPLIERS - 1);
 	div_idx_b = MIN(div_idx_b, N_DIVIDERS - 1);
@@ -1515,12 +1512,63 @@ got_header:
 	const float *coeff_a = devc->cal_coeff[0][div_idx_a][mul_idx_a];
 	const float *coeff_b = devc->cal_coeff[1][div_idx_b][mul_idx_b];
 
+	/* Debug: dump data packet info, raw bytes, and calibration */
+	{
+		int dbg_n = (n_samples < 8) ? n_samples : 8;
+		sr_info("DATA PKT: overview=%d n_samples=%d flags=0x%02x "
+			"divmul=0x%02x (A:div=%d,mul=%d B:div=%d,mul=%d) "
+			"cha_off=%u chb_off=%u input_dec=%u acq_depth=%u "
+			"pf_a=%u pf_b=%u",
+			is_overview, n_samples, flags,
+			h_divmul, div_idx_a, mul_idx_a, div_idx_b, mul_idx_b,
+			h_cha_off, h_chb_off, h_input_dec, h_acq_depth,
+			devc->probe_factor[0], devc->probe_factor[1]);
+		sr_info("CAL A[%d][%d]: c0=%f c1=%f c2=%f",
+			div_idx_a, mul_idx_a,
+			coeff_a[0], coeff_a[1], coeff_a[2]);
+		sr_info("CAL B[%d][%d]: c0=%f c1=%f c2=%f",
+			div_idx_b, mul_idx_b,
+			coeff_b[0], coeff_b[1], coeff_b[2]);
+		sr_info("RAW ChA[0..%d]: %02x %02x %02x %02x %02x %02x %02x %02x",
+			dbg_n - 1,
+			data_buf[0], data_buf[2], data_buf[4], data_buf[6],
+			data_buf[8], data_buf[10], data_buf[12], data_buf[14]);
+		sr_info("RAW ChB[0..%d]: %02x %02x %02x %02x %02x %02x %02x %02x",
+			dbg_n - 1,
+			data_buf[1], data_buf[3], data_buf[5], data_buf[7],
+			data_buf[9], data_buf[11], data_buf[13], data_buf[15]);
+		sr_info("VOLT ChA[0..%d]: %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f",
+			dbg_n - 1,
+			raw_to_voltage(data_buf[0], h_cha_off, coeff_a) * devc->probe_factor[0],
+			raw_to_voltage(data_buf[2], h_cha_off, coeff_a) * devc->probe_factor[0],
+			raw_to_voltage(data_buf[4], h_cha_off, coeff_a) * devc->probe_factor[0],
+			raw_to_voltage(data_buf[6], h_cha_off, coeff_a) * devc->probe_factor[0],
+			raw_to_voltage(data_buf[8], h_cha_off, coeff_a) * devc->probe_factor[0],
+			raw_to_voltage(data_buf[10], h_cha_off, coeff_a) * devc->probe_factor[0],
+			raw_to_voltage(data_buf[12], h_cha_off, coeff_a) * devc->probe_factor[0],
+			raw_to_voltage(data_buf[14], h_cha_off, coeff_a) * devc->probe_factor[0]);
+	}
+
 	/* Check if logic analyser is enabled (header strobe byte at offset 45) */
 	uint8_t strobe_snap = header[45];
 	gboolean la_en = !!(strobe_snap & 0x01); /* bit 0 = LA_ENABLE */
 	gboolean la_ch = !!(strobe_snap & 0x10); /* bit 4 = LA_CHANNEL (0=ChA, 1=ChB) */
 
-	/* --- Send analog channel data --- */
+	/*
+	 * --- Send analog channel data ---
+	 *
+	 * Shared between overview and viewport paths.  The only difference is
+	 * the sample rate reported to sigrok:
+	 *
+	 *   Overview:  100 MHz / 2^(acq_depth_reg + input_dec)
+	 *              Matches DeviceInterface:
+	 *                overview_sample_period =
+	 *                  acquiredSamples / OVERVIEW_SAMPLES * acqSamplePeriod
+	 *                = (2048 * 2^acq_depth) / 2048 * (10ns * 2^input_dec)
+	 *                = 10ns * 2^(acq_depth + input_dec)
+	 *
+	 *   Viewport:  100 MHz / 2^(input_dec + view_dec)
+	 */
 	struct sr_datafeed_packet packet;
 	struct sr_datafeed_analog analog;
 	struct sr_analog_encoding encoding;
@@ -1546,7 +1594,6 @@ got_header:
 	if (!la_en || la_ch != 0) {
 		GSList *ch_a_list = NULL;
 		GSList *l;
-		/* Find CH1 channel object */
 		for (l = sdi->channels; l; l = l->next) {
 			struct sr_channel *ch = l->data;
 			if (ch->index == 0 && ch->enabled) {
@@ -1593,7 +1640,7 @@ got_header:
 
 	/* --- Send logic data if LA is enabled --- */
 	if (la_en) {
-		uint8_t ch_src = la_ch ? 1 : 0; /* which interleaved byte to use */
+		uint8_t ch_src = la_ch ? 1 : 0;
 		struct sr_datafeed_packet logic_packet;
 		struct sr_datafeed_logic logic;
 		uint8_t *logic_buf = g_try_malloc(n_samples);
@@ -1611,6 +1658,29 @@ got_header:
 	}
 
 	g_free(data_buf);
+
+	/*
+	 * Report the effective sample rate to sigrok.
+	 *
+	 * Overview packets: each sample represents
+	 *   acquisition_depth / OVERVIEW_SAMPLES raw ADC samples,
+	 *   so the rate is 100 MHz / 2^(acq_depth_reg + input_dec).
+	 *
+	 * Viewport packets: the FPGA applies INPUT_DECIMATION then
+	 * VIEW_DECIMATION, so the rate is 100 MHz / 2^(input_dec + view_dec).
+	 */
+	if (is_overview) {
+		uint64_t overview_samplerate =
+			100000000ULL >> (h_acq_depth + h_input_dec);
+		sr_session_send_meta(sdi, SR_CONF_SAMPLERATE,
+				g_variant_new_uint64(overview_samplerate));
+	} else {
+		uint8_t h_view_dec = header[HDR_REG_OFFSET + 22];
+		uint64_t viewport_samplerate =
+			100000000ULL >> (h_input_dec + h_view_dec);
+		sr_session_send_meta(sdi, SR_CONF_SAMPLERATE,
+				g_variant_new_uint64(viewport_samplerate));
+	}
 
 	devc->samples_sent += n_samples;
 

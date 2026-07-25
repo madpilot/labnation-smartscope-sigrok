@@ -63,10 +63,10 @@ Usage
              --config samplerate=10000000 \
              --samples 10000 -O csv
 
-  # 1 V/div, DC coupling on CH1; 500 mV/div AC on CH2
+  # 1.56 V/div, DC coupling on CH1; 390 mV/div AC on CH2
   sigrok-cli --driver labnation-smartscope \
-             --channel-group CH1 --config vdiv=1:1,coupling=DC \
-             --channel-group CH2 --config vdiv=500:1000,coupling=AC \
+             --channel-group CH1 --config vdiv=1560mv,coupling=DC \
+             --channel-group CH2 --config vdiv=390mv,coupling=AC \
              --samples 10000
 
   # Logic analyser (D0–D7 on CH2, CH2 analog is sacrificed)
