@@ -304,6 +304,31 @@ struct dev_context {
 	/* Input decimation index (samplerate = 100e6 / 2^n) */
 	uint8_t decimation;
 
+	/*
+	 * Full-acquisition reassembly state.
+	 *
+	 * The FPGA delivers the full capture buffer in chunks of up to
+	 * FETCH_SIZE_MAX (4096 bytes = 2048 interleaved samples).
+	 * We reassemble them into a contiguous buffer and send one
+	 * SR_DF_ANALOG packet per channel when the LAST_ACQ flag arrives.
+	 */
+	uint8_t *acq_buf;            /* interleaved reassembly buffer */
+	uint32_t acq_buf_samples;    /* capacity in samples */
+	uint32_t acq_buf_write_pos;  /* next write position (samples) */
+	uint32_t acq_buf_pre_trig;   /* pre-trigger sample count */
+	gboolean acq_buf_active;     /* TRUE while reassembling */
+
+	/*
+	 * The FPGA's SINGLE-mode re-arm/retrigger cycle is racy: sometimes a
+	 * LAST_ACQ-flagged viewport packet arrives before any full-acq
+	 * chunks (leaving nothing to send), and the FPGA keeps re-arming
+	 * (ARMED bit set) for another internal cycle regardless.  We retry
+	 * (re-trigger) rather than stop on a data-less LAST_ACQ, up to this
+	 * cap, to give a cycle carrying real full-acq chunks a chance to
+	 * arrive before giving up.
+	 */
+	int acq_retry_count;
+
 	/* FPGA register shadow */
 	uint8_t regs[40];
 

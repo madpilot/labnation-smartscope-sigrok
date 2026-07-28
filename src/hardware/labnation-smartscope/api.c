@@ -398,11 +398,19 @@ static int dev_open(struct sr_dev_inst *sdi)
 static int dev_close(struct sr_dev_inst *sdi)
 {
 	struct sr_usb_dev_inst *usb = sdi->conn;
+	struct dev_context *devc = sdi->priv;
 
 	if (!usb->devhdl)
 		return SR_OK;
 
 	sr_info("Closing SmartScope on %d.%d.", usb->bus, usb->address);
+
+	/* Free any in-progress reassembly buffer */
+	if (devc && devc->acq_buf) {
+		g_free(devc->acq_buf);
+		devc->acq_buf = NULL;
+		devc->acq_buf_active = FALSE;
+	}
 
 	smartscope_flush_ep1(sdi);
 	libusb_release_interface(usb->devhdl, USB_INTERFACE);
@@ -669,6 +677,14 @@ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 	devc->stale_acqid = -1;
 	devc->cur_acqid = -1;
 
+	/* Reset reassembly state */
+	devc->acq_buf = NULL;
+	devc->acq_buf_samples = 0;
+	devc->acq_buf_write_pos = 0;
+	devc->acq_buf_pre_trig = 0;
+	devc->acq_buf_active = FALSE;
+	devc->acq_retry_count = 0;
+
 	/*
 	 * Roll (continuous) mode: engage when no sample limit is set.
 	 * The FPGA STR_ROLL strobe enables the hardware scroll buffer;
@@ -680,8 +696,26 @@ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 	                              STR_ROLL, devc->roll_mode);
 	if (ret != SR_OK)
 		return ret;
-	if (devc->roll_mode)
+	if (devc->roll_mode) {
 		devc->trigger_acq_mode = ACQ_MODE_AUTO;
+	} else {
+		/*
+		 * Bounded capture (--samples N): use SINGLE mode instead of
+		 * AUTO.  AUTO is a perpetual live-refresh mode and does not
+		 * appear to ever signal HDR_FLAG_IS_LAST_ACQ (it just keeps
+		 * re-triggering forever) — full-acquisition reassembly relies
+		 * on LAST_ACQ to know the capture is complete, so AUTO mode
+		 * combined with full-acq delivery hangs indefinitely.  SINGLE
+		 * mode captures exactly one bounded acquisition and properly
+		 * signals completion (mirrors the proven-working sequence in
+		 * smartscope_calibrate_adc(), which also uses SINGLE mode).
+		 * We still force-trigger proactively (see below and
+		 * smartscope_acq_start()) so the capture fires immediately
+		 * without requiring a real hardware trigger edge, preserving
+		 * the "just give me N samples now" behaviour sigrok expects.
+		 */
+		devc->trigger_acq_mode = ACQ_MODE_SINGLE;
+	}
 
 	/*
 	 * Check whether any logic channels are enabled by the user.
@@ -717,12 +751,89 @@ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 		return ret;
 
 	/*
-	 * Tell the FPGA to emit viewport (partial) packets continuously, then
-	 * commit.  VIEW_SEND_PARTIAL is an acquisition strobe, so committing it
+	 * Configure the FPGA acquisition depth to match limit_samples.
+	 * ACQUISITION_DEPTH is a power-of-2 index: 2048 << reg_value.
+	 * If limit_samples == 0 (roll mode), keep the default (8 = 512K).
+	 */
+	if (devc->limit_samples > 0) {
+		/* Ceiling division: depth (in units of 2048 samples) must be
+		 * at least enough to hold limit_samples. */
+		uint32_t depth = (uint32_t)((devc->limit_samples + 2047) / 2048);
+		if (depth < 1)
+			depth = 1;
+		uint8_t depth_reg = 0;
+		while (depth > 1 && depth_reg < 11) {
+			depth = (depth + 1) >> 1;
+			depth_reg++;
+		}
+		smartscope_write_fpga_reg(sdi, REG_ACQUISITION_DEPTH, depth_reg);
+		sr_dbg("acq depth reg %u -> %u samples (requested %" PRIu64 ")",
+		       depth_reg, 2048U << depth_reg, devc->limit_samples);
+
+		/*
+		 * VIEW_DECIMATION=0 (undecimated), matching the proven-working
+		 * value used by smartscope_calibrate_adc().  Earlier we set
+		 * this to depth_reg to make the viewport "cover the whole
+		 * acquisition", but that appears to make the FPGA treat the
+		 * (decimated) viewport as a complete representation of the
+		 * capture and mark LAST_ACQ on it directly — skipping
+		 * full-acquisition chunk delivery entirely and giving us
+		 * decimated (not raw) data.  With VIEW_DECIMATION=0 the
+		 * viewport only shows the first 2048 raw samples, leaving the
+		 * rest of the buffer to (hopefully) be delivered via separate
+		 * full-acq chunks before LAST_ACQ is signalled.
+		 */
+		ret = smartscope_write_fpga_reg(sdi, REG_VIEW_DECIMATION, 0);
+		if (ret != SR_OK)
+			return ret;
+		sr_dbg("view decimation reg -> 0 (undecimated, matches calibration)");
+
+		/*
+		 * TRIGGERHOLDOFF is left at 0 from smartscope_calibrate_adc()
+		 * and smartscope_apply_trigger() never rewrites it.  With
+		 * holdoff=0, receive_data()'s pre-trigger math computes
+		 * pre_trig = total_acq - holdoff = total_acq, i.e. the ENTIRE
+		 * capture would be classified as pre-trigger fill and
+		 * discarded, leaving zero post-trigger samples to send.
+		 * Set holdoff to the full acquisition depth so effectively
+		 * none of it is treated as pre-trigger (trigger positioned at
+		 * the very start of the buffer, capturing forward from it —
+		 * matches the "just give me N samples now" semantics).
+		 */
+		uint32_t total_acq_samples = 2048U << depth_reg;
+		uint8_t hb0 = (uint8_t)(total_acq_samples & 0xFF);
+		uint8_t hb1 = (uint8_t)((total_acq_samples >> 8) & 0xFF);
+		uint8_t hb2 = (uint8_t)((total_acq_samples >> 16) & 0xFF);
+		uint8_t hb3 = (uint8_t)((total_acq_samples >> 24) & 0xFF);
+		smartscope_write_fpga_reg(sdi, REG_TRIGGERHOLDOFF_B0, hb0);
+		smartscope_write_fpga_reg(sdi, REG_TRIGGERHOLDOFF_B1, hb1);
+		smartscope_write_fpga_reg(sdi, REG_TRIGGERHOLDOFF_B2, hb2);
+		smartscope_write_fpga_reg(sdi, REG_TRIGGERHOLDOFF_B3, hb3);
+		sr_dbg("trigger holdoff -> %u samples (matched to acq depth)",
+		       total_acq_samples);
+	}
+
+	/*
+	 * VIEW_SEND_PARTIAL controls whether the FPGA delivers full-
+	 * acquisition chunks (FALSE) or just streams viewport frames
+	 * forever (TRUE):
+	 *
+	 * Roll/continuous mode (limit_samples == 0) — TRUE.  This is a
+	 *   perpetual live-refresh mode; it never signals HDR_FLAG_IS_LAST_ACQ,
+	 *   so full-acquisition reassembly (which waits for that flag) would
+	 *   hang forever.  Restore the original, proven viewport-streaming
+	 *   behaviour: continuous 2048-sample viewport frames, sent directly
+	 *   as SR_DF_ANALOG in the receive loop below.
+	 * Bounded capture (limit_samples > 0) — FALSE.  SINGLE mode captures
+	 *   one bounded acquisition; the FPGA sends overview + full-acq
+	 *   chunks + a trailing viewport, and receive_data() reassembles the
+	 *   full-acq chunks into one contiguous raw buffer.
+	 *
+	 * VIEW_SEND_PARTIAL is an acquisition strobe, so committing it
 	 * toggles SCOPE_UPDATE and starts a fresh acquisition run.
 	 */
 	ret = smartscope_write_strobe((struct sr_dev_inst *)sdi,
-	                              STR_VIEW_SEND_PARTIAL, TRUE);
+	                              STR_VIEW_SEND_PARTIAL, devc->roll_mode);
 	if (ret != SR_OK)
 		return ret;
 
@@ -745,7 +856,29 @@ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 			smartscope_receive_data, (void *)sdi);
 
 	/* Start a fresh acquisition */
-	return smartscope_acq_start((struct sr_dev_inst *)sdi);
+	ret = smartscope_acq_start((struct sr_dev_inst *)sdi);
+	if (ret != SR_OK)
+		return ret;
+
+	/*
+	 * In AUTO and SINGLE modes, proactively force a trigger right after
+	 * ACQ_START.  With VIEW_SEND_PARTIAL=FALSE (full-acquisition
+	 * delivery) the FPGA does not appear to emit ANY header
+	 * spontaneously while merely armed/waiting — unlike viewport mode,
+	 * which streams headers continuously.  Without this nudge,
+	 * receive_data() would wait forever for a header that never arrives
+	 * (mirrors the explicit ACQ_START + FORCE_TRIGGER pairing used by
+	 * smartscope_calibrate_adc(), which also runs in SINGLE mode).
+	 * NORMAL mode genuinely waits for a real hardware trigger edge, so
+	 * it is excluded.
+	 */
+	if (devc->trigger_acq_mode != ACQ_MODE_NORMAL) {
+		g_usleep(5 * 1000);
+		smartscope_write_strobe((struct sr_dev_inst *)sdi,
+				STR_FORCE_TRIGGER, TRUE);
+	}
+
+	return SR_OK;
 }
 
 /* --------------------------------------------------------------------------
@@ -757,6 +890,13 @@ static int dev_acquisition_stop(struct sr_dev_inst *sdi)
 	struct dev_context *devc = sdi->priv;
 
 	devc->state = ACQ_STOPPING;
+
+	/* Free any in-progress reassembly buffer */
+	if (devc->acq_buf) {
+		g_free(devc->acq_buf);
+		devc->acq_buf = NULL;
+		devc->acq_buf_active = FALSE;
+	}
 
 	return SR_OK;
 }

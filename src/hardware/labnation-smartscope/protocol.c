@@ -1280,17 +1280,26 @@ SR_PRIV int smartscope_acq_start(struct sr_dev_inst *sdi)
 	int ret;
 
 	ret = smartscope_write_strobe(sdi, STR_ACQ_START, TRUE);
+	sr_dbg("ACQ_START write ret=%d.", ret);
 	if (ret != SR_OK)
 		return ret;
 
 	/*
-	 * In AUTO mode the FPGA self-triggers on timeout, so we also issue a
-	 * software FORCE_TRIGGER to get the first frame immediately without
-	 * waiting for the hardware timeout.  In NORMAL and SINGLE modes the
-	 * FPGA waits for a real hardware edge — do not force.
+	 * In AUTO and SINGLE modes we issue a software FORCE_TRIGGER to get
+	 * the first frame immediately without waiting for a real hardware
+	 * edge (mirrors smartscope_calibrate_adc(), which uses SINGLE mode
+	 * with an explicit forced trigger).  Only NORMAL mode genuinely
+	 * waits for a real hardware trigger edge — do not force there.
+	 *
+	 * A short settle delay between ACQ_START and FORCE_TRIGGER mirrors
+	 * the proven-working sequence in smartscope_calibrate_adc(); sending
+	 * them back-to-back with no delay may cause FORCE_TRIGGER to be
+	 * missed by the FPGA's state machine.
 	 */
-	if (devc->trigger_acq_mode == ACQ_MODE_AUTO) {
+	if (devc->trigger_acq_mode != ACQ_MODE_NORMAL) {
+		g_usleep(5 * 1000);
 		ret = smartscope_write_strobe(sdi, STR_FORCE_TRIGGER, TRUE);
+		sr_dbg("FORCE_TRIGGER write ret=%d.", ret);
 	}
 	return ret;
 }
@@ -1314,271 +1323,26 @@ static float raw_to_voltage(uint8_t raw, uint8_t yoffset,
 	return (float)raw * coeff[0] + (float)yoffset * coeff[1] + coeff[2];
 }
 
-SR_PRIV int smartscope_receive_data(int fd, int revents, void *cb_data)
+/*
+ * Send one viewport frame directly as SR_DF_ANALOG (+ SR_DF_LOGIC if LA is
+ * enabled).  Used only in roll/continuous mode (VIEW_SEND_PARTIAL=TRUE),
+ * where the FPGA streams a fresh 2048-sample viewport frame continuously
+ * and there is no full-acquisition reassembly step — each frame is a
+ * complete, independent unit of data delivered directly to the session,
+ * exactly like the original (pre full-acq) implementation.
+ */
+static void smartscope_send_viewport_data(const struct sr_dev_inst *sdi,
+		int n_samples, const uint8_t *data_buf,
+		uint8_t h_cha_off, uint8_t h_chb_off,
+		const float *coeff_a, const float *coeff_b,
+		gboolean la_en, gboolean la_ch,
+		uint64_t samplerate)
 {
-	struct sr_dev_inst *sdi = cb_data;
 	struct dev_context *devc = sdi->priv;
-	struct drv_context *drvc = sdi->driver->context;
-	struct sr_usb_dev_inst *usb = sdi->conn;
-	struct timeval tv;
-	uint8_t header[HEADER_SIZE];
-	uint8_t flags;
-	uint16_t n_bursts;
-	uint8_t bpb;
-	int transferred, ret;
 
-	(void)fd;
-	(void)revents;
+	sr_session_send_meta(sdi, SR_CONF_SAMPLERATE,
+			g_variant_new_uint64(samplerate));
 
-	/* Let libusb process any pending events */
-	tv.tv_sec = 0;
-	tv.tv_usec = 0;
-	libusb_handle_events_timeout(drvc->sr_ctx->libusb_ctx, &tv);
-
-
-	if (devc->state == ACQ_STOPPING) {
-		sr_dbg("Stopping acquisition.");
-		smartscope_acq_stop(sdi);
-		usb_source_remove(sdi->session, drvc->sr_ctx);
-		std_session_send_df_end(sdi);
-		devc->state = ACQ_IDLE;
-		return TRUE;
-	}
-
-	if (devc->state != ACQ_RUNNING)
-		return TRUE;
-
-	/* --- Read 64-byte header from EP1 --- */
-	ret = libusb_bulk_transfer(usb->devhdl, EP_DATA_IN,
-			header, HEADER_SIZE, &transferred, 200);
-	if (ret < 0 || transferred != HEADER_SIZE) {
-		/* Timeout is normal when awaiting trigger; just continue */
-		return TRUE;
-	}
-
-	/* Validate magic bytes — if wrong, keep reading 64-byte chunks until
-	 * we find the 'L','N' magic or time out. */
-	if (header[0] != HEADER_MAGIC_0 || header[1] != HEADER_MAGIC_1) {
-		sr_dbg("Bad header magic: %02x %02x, resyncing.", header[0], header[1]);
-		for (int sync = 0; sync < 128; sync++) {
-			ret = libusb_bulk_transfer(usb->devhdl, EP_DATA_IN,
-					header, HEADER_SIZE, &transferred, 100);
-			if (ret < 0 || transferred != HEADER_SIZE)
-				return TRUE; /* timed out — nothing to sync to */
-			if (header[0] == HEADER_MAGIC_0 && header[1] == HEADER_MAGIC_1)
-				goto got_header;
-		}
-		return TRUE;
-	}
-got_header:
-
-	flags  = header[10];
-	bpb    = header[3];
-	n_bursts = (uint16_t)((header[4]) | ((uint16_t)header[5] << 8));
-
-	gboolean in_auto = (devc->trigger_acq_mode == ACQ_MODE_AUTO);
-	gboolean in_single = (devc->trigger_acq_mode == ACQ_MODE_SINGLE);
-
-	/*
-	 * TimedOut: the FPGA produced a header but no sample data.
-	 *
-	 * AUTO   — the FPGA will self-retrigger; issue a software force so we
-	 *           get the next frame quickly rather than waiting for the hw
-	 *           timeout to fire again.
-	 * NORMAL — the FPGA is still armed waiting for the trigger edge;
-	 *           do nothing and keep polling.
-	 * SINGLE — same as NORMAL.
-	 */
-	if (flags & HDR_FLAG_TIMED_OUT) {
-		if (in_auto)
-			smartscope_write_strobe(sdi, STR_FORCE_TRIGGER, TRUE);
-		return TRUE;
-	}
-
-	/*
-	 * If the FPGA is still armed / awaiting trigger, the data buffer
-	 * contains pre-trigger fill (all midscale 0x80) — discard it.
-	 * In AUTO mode, issue a FORCE_TRIGGER so we get real data promptly.
-	 * In NORMAL/SINGLE mode, just keep polling.
-	 */
-	if (flags & (HDR_FLAG_AWAITING_TRIGGER | HDR_FLAG_ARMED)) {
-		if (in_auto)
-			smartscope_write_strobe(sdi, STR_FORCE_TRIGGER, TRUE);
-		return TRUE;
-	}
-
-	/* Determine data size */
-	int data_bytes;
-	gboolean is_overview = !!(flags & HDR_FLAG_IS_OVERVIEW);
-
-	if (is_overview) {
-		data_bytes = OVERVIEW_DATA_BYTES;
-	} else {
-		data_bytes = (int)n_bursts * (int)bpb;
-	}
-
-	if (data_bytes <= 0) {
-		if (in_auto)
-			smartscope_write_strobe(sdi, STR_FORCE_TRIGGER, TRUE);
-		return TRUE;
-	}
-
-	/* --- Read sample data --- */
-	uint8_t *data_buf = g_try_malloc(data_bytes);
-	if (!data_buf) {
-		sr_err("Failed to allocate data buffer.");
-		return TRUE;
-	}
-
-	ret = libusb_bulk_transfer(usb->devhdl, EP_DATA_IN,
-			data_buf, data_bytes, &transferred, 2000);
-	if (ret < 0 || transferred != data_bytes) {
-		sr_dbg("EP1 data read failed/short: %s, got %d of %d.",
-			libusb_error_name(ret), transferred, data_bytes);
-		g_free(data_buf);
-		if (in_auto)
-			smartscope_write_strobe(sdi, STR_FORCE_TRIGGER, TRUE);
-		return TRUE;
-	}
-
-	int n_samples = transferred / 2;
-	if (n_samples <= 0) {
-		g_free(data_buf);
-		return TRUE;
-	}
-
-	/*
-	 * Fresh-acquisition gating.
-	 *
-	 * When we start, the EP1 pipe still holds a stale packet left over from
-	 * the init-time ADC calibration.  Its acquisition_id (header byte 11) is
-	 * whatever the calibration run used.  We must not present that stale data
-	 * to the session.
-	 *
-	 * Strategy: the first packet we see defines the "stale" id.  We keep
-	 * discarding packets carrying that id (re-forcing a trigger in AUTO so a
-	 * new acquisition is produced) until a DIFFERENT id shows up.  That new id
-	 * is our first genuinely fresh frame; from then on we accept everything.
-	 *
-	 * This runs for BOTH overview and viewport packets — they share the same
-	 * acquisition id.
-	 */
-	uint8_t acqid = header[11];
-	if (!devc->acq_primed) {
-		if (devc->stale_acqid < 0) {
-			/* First packet after start — treat its id as stale. */
-			devc->stale_acqid = acqid;
-			sr_dbg("Priming: stale acqid = %u, discarding.", acqid);
-			g_free(data_buf);
-			if (in_auto)
-				smartscope_write_strobe(sdi, STR_FORCE_TRIGGER, TRUE);
-			return TRUE;
-		}
-		if (acqid == (uint8_t)devc->stale_acqid) {
-			/* Still the same stale acquisition — discard and re-trigger. */
-			g_free(data_buf);
-			if (in_auto)
-				smartscope_write_strobe(sdi, STR_FORCE_TRIGGER, TRUE);
-			return TRUE;
-		}
-		/* A new acquisition id — we are now locked onto fresh data. */
-		devc->acq_primed = TRUE;
-		devc->cur_acqid = acqid;
-		sr_dbg("Primed on fresh acqid = %u.", acqid);
-	}
-
-	/*
-	 * --- Read acquisition settings from header register snapshot ---
-	 *
-	 * Both overview and viewport packets carry the same 30-byte register
-	 * snapshot at header offset HDR_REG_OFFSET (15).
-	 */
-	uint8_t h_divmul    = header[HDR_REG_OFFSET + 8];  /* DIVIDER_MULTIPLIER */
-	uint8_t h_cha_off   = header[HDR_REG_OFFSET + 6];  /* CHA_YOFFSET_VOLTAGE */
-	uint8_t h_chb_off   = header[HDR_REG_OFFSET + 7];  /* CHB_YOFFSET_VOLTAGE */
-	uint8_t h_input_dec = header[HDR_REG_OFFSET + 9];  /* INPUT_DECIMATION */
-	uint8_t h_acq_depth = header[HDR_REG_OFFSET + 21]; /* ACQUISITION_DEPTH */
-
-	int div_idx_a  = (h_divmul >> 0) & 0x3;
-	int mul_idx_a  = (h_divmul >> 2) & 0x3;
-	int div_idx_b  = (h_divmul >> 4) & 0x3;
-	int mul_idx_b  = (h_divmul >> 6) & 0x3;
-
-	div_idx_a = MIN(div_idx_a, N_DIVIDERS - 1);
-	mul_idx_a = MIN(mul_idx_a, N_MULTIPLIERS - 1);
-	div_idx_b = MIN(div_idx_b, N_DIVIDERS - 1);
-	mul_idx_b = MIN(mul_idx_b, N_MULTIPLIERS - 1);
-
-	const float *coeff_a = devc->cal_coeff[0][div_idx_a][mul_idx_a];
-	const float *coeff_b = devc->cal_coeff[1][div_idx_b][mul_idx_b];
-
-	/* Debug: dump data packet info, raw bytes, and calibration */
-	{
-		int dbg_n = (n_samples < 8) ? n_samples : 8;
-		sr_info("DATA PKT: overview=%d n_samples=%d flags=0x%02x "
-			"divmul=0x%02x (A:div=%d,mul=%d B:div=%d,mul=%d) "
-			"cha_off=%u chb_off=%u input_dec=%u acq_depth=%u "
-			"pf_a=%u pf_b=%u",
-			is_overview, n_samples, flags,
-			h_divmul, div_idx_a, mul_idx_a, div_idx_b, mul_idx_b,
-			h_cha_off, h_chb_off, h_input_dec, h_acq_depth,
-			devc->probe_factor[0], devc->probe_factor[1]);
-		sr_info("CAL A[%d][%d]: c0=%f c1=%f c2=%f",
-			div_idx_a, mul_idx_a,
-			coeff_a[0], coeff_a[1], coeff_a[2]);
-		sr_info("CAL B[%d][%d]: c0=%f c1=%f c2=%f",
-			div_idx_b, mul_idx_b,
-			coeff_b[0], coeff_b[1], coeff_b[2]);
-		sr_info("RAW ChA[0..%d]: %02x %02x %02x %02x %02x %02x %02x %02x",
-			dbg_n - 1,
-			data_buf[0], data_buf[2], data_buf[4], data_buf[6],
-			data_buf[8], data_buf[10], data_buf[12], data_buf[14]);
-		sr_info("RAW ChB[0..%d]: %02x %02x %02x %02x %02x %02x %02x %02x",
-			dbg_n - 1,
-			data_buf[1], data_buf[3], data_buf[5], data_buf[7],
-			data_buf[9], data_buf[11], data_buf[13], data_buf[15]);
-		sr_info("VOLT ChA[0..%d]: %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f",
-			dbg_n - 1,
-			raw_to_voltage(data_buf[0], h_cha_off, coeff_a) * devc->probe_factor[0],
-			raw_to_voltage(data_buf[2], h_cha_off, coeff_a) * devc->probe_factor[0],
-			raw_to_voltage(data_buf[4], h_cha_off, coeff_a) * devc->probe_factor[0],
-			raw_to_voltage(data_buf[6], h_cha_off, coeff_a) * devc->probe_factor[0],
-			raw_to_voltage(data_buf[8], h_cha_off, coeff_a) * devc->probe_factor[0],
-			raw_to_voltage(data_buf[10], h_cha_off, coeff_a) * devc->probe_factor[0],
-			raw_to_voltage(data_buf[12], h_cha_off, coeff_a) * devc->probe_factor[0],
-			raw_to_voltage(data_buf[14], h_cha_off, coeff_a) * devc->probe_factor[0]);
-	}
-
-	/* Check if logic analyser is enabled (header strobe byte at offset 45) */
-	uint8_t strobe_snap = header[45];
-	gboolean la_en = !!(strobe_snap & 0x01); /* bit 0 = LA_ENABLE */
-	gboolean la_ch = !!(strobe_snap & 0x10); /* bit 4 = LA_CHANNEL (0=ChA, 1=ChB) */
-
-	/*
-	 * Report the effective sample rate BEFORE sending data so sigrok
-	 * associates it with the correct packet.
-	 *
-	 * Overview:  100 MHz / 2^(acq_depth_reg + input_dec)
-	 * Viewport:  100 MHz / 2^(input_dec + view_dec)
-	 */
-	if (is_overview) {
-		uint64_t overview_samplerate =
-			100000000ULL >> (h_acq_depth + h_input_dec);
-		sr_session_send_meta(sdi, SR_CONF_SAMPLERATE,
-				g_variant_new_uint64(overview_samplerate));
-	} else {
-		uint8_t h_view_dec = header[HDR_REG_OFFSET + 22];
-		uint64_t viewport_samplerate =
-			100000000ULL >> (h_input_dec + h_view_dec);
-		sr_session_send_meta(sdi, SR_CONF_SAMPLERATE,
-				g_variant_new_uint64(viewport_samplerate));
-	}
-
-	/*
-	 * --- Send analog channel data ---
-	 *
-	 * Shared between overview and viewport paths.
-	 */
 	struct sr_datafeed_packet packet;
 	struct sr_datafeed_analog analog;
 	struct sr_analog_encoding encoding;
@@ -1586,7 +1350,6 @@ got_header:
 	struct sr_analog_spec spec;
 
 	sr_analog_init(&analog, &encoding, &meaning, &spec, 3);
-
 	packet.type = SR_DF_ANALOG;
 	packet.payload = &analog;
 	analog.num_samples = n_samples;
@@ -1596,8 +1359,8 @@ got_header:
 
 	float *ch_data = g_try_malloc(n_samples * sizeof(float));
 	if (!ch_data) {
-		g_free(data_buf);
-		return TRUE;
+		sr_err("Failed to allocate channel data buffer.");
+		return;
 	}
 
 	/* Channel A (or skip if LA is using it) */
@@ -1666,28 +1429,154 @@ got_header:
 			g_free(logic_buf);
 		}
 	}
+}
 
-	g_free(data_buf);
+/*
+ * Send the reassembled full-acquisition buffer (if any) to the session,
+ * then free it.
+ *
+ * This must be called whenever HDR_FLAG_IS_LAST_ACQ is seen, regardless
+ * of which packet type (overview / full-acq chunk / viewport) carries the
+ * flag.  In the normal packet sequence (overview -> full-acq chunks ->
+ * viewport) the flag is set on the trailing VIEWPORT packet, even though
+ * the viewport's own data is discarded — the reassembled full-acq buffer
+ * is what actually gets sent here.
+ */
+static void smartscope_finish_full_acq(const struct sr_dev_inst *sdi,
+		uint8_t h_input_dec, uint8_t h_cha_off, uint8_t h_chb_off,
+		const float *coeff_a, const float *coeff_b,
+		gboolean la_en, gboolean la_ch)
+{
+	struct dev_context *devc = sdi->priv;
 
-	devc->samples_sent += n_samples;
+	if (!devc->acq_buf_active) {
+		/* Nothing was reassembled this acquisition. */
+		sr_warn("LAST_ACQ with no reassembled data — no full-acq "
+			"chunks arrived this acquisition.");
+		return;
+	}
 
-	/* Check sample limit */
+	uint32_t send_samples = devc->acq_buf_write_pos;
+	if (devc->limit_samples > 0 && send_samples > devc->limit_samples)
+		send_samples = (uint32_t)devc->limit_samples;
+
+	sr_info("LAST_ACQ — sending %u of %u reassembled samples.",
+		send_samples, devc->acq_buf_write_pos);
+
+	if (send_samples > 0) {
+		uint64_t effective_samplerate = 100000000ULL >> h_input_dec;
+		sr_session_send_meta(sdi, SR_CONF_SAMPLERATE,
+				g_variant_new_uint64(effective_samplerate));
+
+		struct sr_datafeed_packet packet;
+		struct sr_datafeed_analog analog;
+		struct sr_analog_encoding encoding;
+		struct sr_analog_meaning meaning;
+		struct sr_analog_spec spec;
+
+		sr_analog_init(&analog, &encoding, &meaning, &spec, 3);
+		packet.type = SR_DF_ANALOG;
+		packet.payload = &analog;
+		analog.num_samples = send_samples;
+		analog.meaning->mq = SR_MQ_VOLTAGE;
+		analog.meaning->unit = SR_UNIT_VOLT;
+		analog.meaning->mqflags = 0;
+
+		float *ch_data = g_try_malloc(send_samples * sizeof(float));
+		if (ch_data) {
+			/* Channel A (or skip if LA is using it) */
+			if (!la_en || la_ch != 0) {
+				GSList *ch_a_list = NULL;
+				GSList *l;
+				for (l = sdi->channels; l; l = l->next) {
+					struct sr_channel *ch = l->data;
+					if (ch->index == 0 && ch->enabled) {
+						ch_a_list = g_slist_append(NULL, ch);
+						break;
+					}
+				}
+				if (ch_a_list) {
+					float pf_a = (float)devc->probe_factor[0];
+					for (uint32_t i = 0; i < send_samples; i++)
+						ch_data[i] = raw_to_voltage(
+							devc->acq_buf[i * 2 + 0],
+							h_cha_off, coeff_a) * pf_a;
+					analog.meaning->channels = ch_a_list;
+					analog.data = ch_data;
+					sr_session_send(sdi, &packet);
+					g_slist_free(ch_a_list);
+				}
+			}
+
+			/* Channel B (or skip if LA is using it) */
+			if (!la_en || la_ch != 1) {
+				GSList *ch_b_list = NULL;
+				GSList *l;
+				for (l = sdi->channels; l; l = l->next) {
+					struct sr_channel *ch = l->data;
+					if (ch->index == 1 && ch->enabled) {
+						ch_b_list = g_slist_append(NULL, ch);
+						break;
+					}
+				}
+				if (ch_b_list) {
+					float pf_b = (float)devc->probe_factor[1];
+					for (uint32_t i = 0; i < send_samples; i++)
+						ch_data[i] = raw_to_voltage(
+							devc->acq_buf[i * 2 + 1],
+							h_chb_off, coeff_b) * pf_b;
+					analog.meaning->channels = ch_b_list;
+					analog.data = ch_data;
+					sr_session_send(sdi, &packet);
+					g_slist_free(ch_b_list);
+				}
+			}
+			g_free(ch_data);
+		} else {
+			sr_err("Failed to allocate channel data buffer.");
+		}
+
+		/* Logic data if LA is enabled */
+		if (la_en) {
+			uint8_t ch_src = la_ch ? 1 : 0;
+			uint8_t *logic_buf = g_try_malloc(send_samples);
+			if (logic_buf) {
+				struct sr_datafeed_packet logic_packet;
+				struct sr_datafeed_logic logic;
+				for (uint32_t i = 0; i < send_samples; i++)
+					logic_buf[i] = devc->acq_buf[i * 2 + ch_src];
+				logic_packet.type = SR_DF_LOGIC;
+				logic_packet.payload = &logic;
+				logic.length = send_samples;
+				logic.unitsize = 1;
+				logic.data = logic_buf;
+				sr_session_send(sdi, &logic_packet);
+				g_free(logic_buf);
+			}
+		}
+
+		devc->samples_sent += send_samples;
+	}
+
+	g_free(devc->acq_buf);
+	devc->acq_buf = NULL;
+	devc->acq_buf_active = FALSE;
+}
+
+/*
+ * Re-arm the FPGA for the next acquisition, or stop, based on trigger
+ * mode and whether the requested sample count has been reached.
+ */
+static void smartscope_rearm(const struct sr_dev_inst *sdi,
+		gboolean in_single, gboolean in_auto)
+{
+	struct dev_context *devc = sdi->priv;
+
 	if (devc->limit_samples > 0 && devc->samples_sent >= devc->limit_samples) {
 		sr_info("Requested sample count reached (%" PRIu64 ").",
 			devc->samples_sent);
 		devc->state = ACQ_STOPPING;
-		return TRUE;
-	}
-
-	/*
-	 * Post-frame action depends on acquisition mode:
-	 *
-	 * AUTO   — re-force trigger immediately to keep data flowing.
-	 * NORMAL — the FPGA re-arms itself after delivering each frame;
-	 *          re-issue ACQ_START so it waits for the next edge.
-	 * SINGLE — one frame captured; stop.
-	 */
-	if (in_single) {
+	} else if (in_single) {
 		sr_dbg("Single acquisition complete.");
 		devc->state = ACQ_STOPPING;
 	} else if (in_auto) {
@@ -1696,6 +1585,519 @@ got_header:
 		/* NORMAL: re-arm for next trigger */
 		smartscope_write_strobe(sdi, STR_ACQ_START, TRUE);
 	}
+}
+
+/* Max retries for a data-less LAST_ACQ before giving up (see below). */
+#define ACQ_RETRY_MAX 20
+
+/*
+ * Called at every point where HDR_FLAG_IS_LAST_ACQ (or the reassembly
+ * buffer being completely full) signals "this acquisition is done".
+ *
+ * In SINGLE mode the FPGA's re-arm cycle is racy: a LAST_ACQ-flagged
+ * viewport packet can arrive before any full-acq chunks do, and the FPGA
+ * keeps re-arming (ARMED bit set) for another internal cycle regardless.
+ * If we have no reassembled data yet, retry (re-trigger) rather than
+ * stopping immediately, giving a cycle that actually carries full-acq
+ * chunks a chance to arrive — up to a cap, so we don't hang forever if
+ * full-acq delivery genuinely never happens for some configuration.
+ */
+static void smartscope_complete_or_retry(const struct sr_dev_inst *sdi,
+		uint8_t h_input_dec, uint8_t h_cha_off, uint8_t h_chb_off,
+		const float *coeff_a, const float *coeff_b,
+		gboolean la_en, gboolean la_ch,
+		gboolean in_single, gboolean in_auto)
+{
+	struct dev_context *devc = sdi->priv;
+
+	if (!devc->acq_buf_active && in_single) {
+		devc->acq_retry_count++;
+		if (devc->acq_retry_count < ACQ_RETRY_MAX) {
+			sr_dbg("LAST_ACQ with no data (retry %d/%d) — re-triggering.",
+			       devc->acq_retry_count, ACQ_RETRY_MAX);
+			smartscope_write_strobe(sdi, STR_ACQ_START, TRUE);
+			g_usleep(5 * 1000);
+			smartscope_write_strobe(sdi, STR_FORCE_TRIGGER, TRUE);
+			return;
+		}
+		sr_warn("Giving up after %d retries with no full-acq data.",
+			devc->acq_retry_count);
+	}
+
+	devc->acq_retry_count = 0;
+	smartscope_finish_full_acq(sdi, h_input_dec, h_cha_off, h_chb_off,
+			coeff_a, coeff_b, la_en, la_ch);
+	smartscope_rearm(sdi, in_single, in_auto);
+}
+
+SR_PRIV int smartscope_receive_data(int fd, int revents, void *cb_data)
+{
+	struct sr_dev_inst *sdi = cb_data;
+	struct dev_context *devc = sdi->priv;
+	struct drv_context *drvc = sdi->driver->context;
+	struct sr_usb_dev_inst *usb = sdi->conn;
+	struct timeval tv;
+	uint8_t header[HEADER_SIZE];
+	uint8_t flags;
+	uint16_t n_bursts;
+	uint8_t bpb;
+	int transferred, ret;
+
+	(void)fd;
+	(void)revents;
+
+	/* Let libusb process any pending events */
+	tv.tv_sec = 0;
+	tv.tv_usec = 0;
+	libusb_handle_events_timeout(drvc->sr_ctx->libusb_ctx, &tv);
+
+
+	if (devc->state == ACQ_STOPPING) {
+		sr_dbg("Stopping acquisition.");
+		smartscope_acq_stop(sdi);
+		usb_source_remove(sdi->session, drvc->sr_ctx);
+		std_session_send_df_end(sdi);
+		devc->state = ACQ_IDLE;
+		return TRUE;
+	}
+
+	if (devc->state != ACQ_RUNNING)
+		return TRUE;
+
+	/* --- Read 64-byte header from EP1 --- */
+	ret = libusb_bulk_transfer(usb->devhdl, EP_DATA_IN,
+			header, HEADER_SIZE, &transferred, 200);
+	if (ret < 0 || transferred != HEADER_SIZE) {
+		/*
+		 * Genuine USB timeout: no header at all arrived.  In
+		 * full-acquisition mode the FPGA does not appear to emit
+		 * headers spontaneously while armed/waiting for a trigger
+		 * (unlike viewport mode, which streams continuously) — so
+		 * nudge it periodically in AUTO mode, mirroring the retry
+		 * loop in smartscope_calibrate_adc().
+		 */
+		if (devc->trigger_acq_mode != ACQ_MODE_NORMAL) {
+			sr_spew("Header read timeout (%s) — re-nudging FORCE_TRIGGER.",
+				libusb_error_name(ret));
+			smartscope_write_strobe(sdi, STR_FORCE_TRIGGER, TRUE);
+		}
+		return TRUE;
+	}
+
+	/* Validate magic bytes — if wrong, keep reading 64-byte chunks until
+	 * we find the 'L','N' magic or time out. */
+	if (header[0] != HEADER_MAGIC_0 || header[1] != HEADER_MAGIC_1) {
+		sr_dbg("Bad header magic: %02x %02x, resyncing.", header[0], header[1]);
+		for (int sync = 0; sync < 128; sync++) {
+			ret = libusb_bulk_transfer(usb->devhdl, EP_DATA_IN,
+					header, HEADER_SIZE, &transferred, 100);
+			if (ret < 0 || transferred != HEADER_SIZE)
+				return TRUE; /* timed out — nothing to sync to */
+			if (header[0] == HEADER_MAGIC_0 && header[1] == HEADER_MAGIC_1)
+				goto got_header;
+		}
+		return TRUE;
+	}
+got_header:
+
+	flags  = header[10];
+	bpb    = header[3];
+	n_bursts = (uint16_t)((header[4]) | ((uint16_t)header[5] << 8));
+
+	/*
+	 * in_auto: "should we proactively/periodically FORCE_TRIGGER".
+	 * True for AUTO (perpetual live-refresh) and SINGLE (one bounded
+	 * capture, forced immediately rather than waiting for a real edge —
+	 * mirrors smartscope_calibrate_adc()).  False only for NORMAL, which
+	 * genuinely waits for a real hardware trigger edge.
+	 */
+	gboolean in_auto = (devc->trigger_acq_mode != ACQ_MODE_NORMAL);
+	gboolean in_single = (devc->trigger_acq_mode == ACQ_MODE_SINGLE);
+
+	/*
+	 * TimedOut: the FPGA produced a header but no sample data — the
+	 * acquisition's arming appears to have expired/lapsed.  A bare
+	 * FORCE_TRIGGER alone is not enough to recover from this state (the
+	 * same TIMED_OUT header just repeats forever with an unchanged
+	 * acquisition_id).  smartscope_calibrate_adc()'s proven retry loop
+	 * re-issues BOTH ACQ_START and FORCE_TRIGGER together on this exact
+	 * condition — mirror that here.
+	 *
+	 * AUTO/SINGLE — re-arm (ACQ_START) and force a fresh trigger so we
+	 *               don't wait for the hw timeout to fire again.
+	 * NORMAL      — the FPGA is still armed waiting for a real trigger
+	 *               edge; do nothing and keep polling.
+	 */
+	if (flags & HDR_FLAG_TIMED_OUT) {
+		if (in_auto) {
+			smartscope_write_strobe(sdi, STR_ACQ_START, TRUE);
+			g_usleep(5 * 1000);
+			smartscope_write_strobe(sdi, STR_FORCE_TRIGGER, TRUE);
+		}
+		return TRUE;
+	}
+
+	/*
+	 * NOTE: we deliberately do NOT early-return on
+	 * HDR_FLAG_AWAITING_TRIGGER / HDR_FLAG_ARMED here.  Those flags are
+	 * just status bits and can coexist with a packet that legitimately
+	 * carries real, completed data (e.g. flags == ACQUIRING|IS_LAST_ACQ|
+	 * ARMED — "this is the final packet of a just-finished acquisition,
+	 * AND the scope has already re-armed for the next one").  Treating
+	 * ARMED/AWAITING as "no data follows" and skipping the data-body
+	 * read (as TIMED_OUT correctly does) would leave that packet's real
+	 * data sitting unread in the USB pipe, desyncing every subsequent
+	 * header read ("Bad header magic" resyncs) and silently discarding
+	 * a completed acquisition on every cycle.  Packets with no
+	 * meaningful data (pure pre-trigger fill, no LAST_ACQ) are already
+	 * harmlessly discarded further down by the overview/viewport/
+	 * full-acq dispatch logic, so no special handling is needed here.
+	 */
+
+	/* Determine data size */
+	int data_bytes;
+	gboolean is_overview = !!(flags & HDR_FLAG_IS_OVERVIEW);
+	gboolean is_full_acq = !!(flags & HDR_FLAG_IS_FULL_ACQ);
+	gboolean is_viewport = !is_overview && !is_full_acq;
+
+	if (is_overview) {
+		data_bytes = OVERVIEW_DATA_BYTES;
+	} else {
+		data_bytes = (int)n_bursts * (int)bpb;
+	}
+
+	if (data_bytes <= 0) {
+		if (in_auto)
+			smartscope_write_strobe(sdi, STR_FORCE_TRIGGER, TRUE);
+		return TRUE;
+	}
+
+	/* --- Read sample data --- */
+	uint8_t *data_buf = g_try_malloc(data_bytes);
+	if (!data_buf) {
+		sr_err("Failed to allocate data buffer.");
+		return TRUE;
+	}
+
+	ret = libusb_bulk_transfer(usb->devhdl, EP_DATA_IN,
+			data_buf, data_bytes, &transferred, 2000);
+	if (ret < 0 || transferred != data_bytes) {
+		sr_dbg("EP1 data read failed/short: %s, got %d of %d.",
+			libusb_error_name(ret), transferred, data_bytes);
+		g_free(data_buf);
+		if (in_auto)
+			smartscope_write_strobe(sdi, STR_FORCE_TRIGGER, TRUE);
+		return TRUE;
+	}
+
+	int n_samples = transferred / 2;
+	uint8_t *data_alloc = data_buf; /* original pointer — survives ptr adjustment */
+	if (n_samples <= 0) {
+		g_free(data_alloc);
+		return TRUE;
+	}
+
+	/*
+	 * Fresh-acquisition gating.
+	 *
+	 * When we start, the EP1 pipe still holds a stale packet left over from
+	 * the init-time ADC calibration.  Its acquisition_id (header byte 11) is
+	 * whatever the calibration run used.  We must not present that stale data
+	 * to the session.
+	 *
+	 * Strategy: the first packet we see defines the "stale" id.  We keep
+	 * discarding packets carrying that id (re-forcing a trigger in AUTO so a
+	 * new acquisition is produced) until a DIFFERENT id shows up.  That new id
+	 * is our first genuinely fresh frame; from then on we accept everything.
+	 *
+	 * This runs for ALL packet types — they share the same acquisition id.
+	 */
+	uint8_t acqid = header[11];
+	if (!devc->acq_primed) {
+		if (devc->stale_acqid < 0) {
+			/* First packet after start — treat its id as stale. */
+			devc->stale_acqid = acqid;
+			sr_dbg("Priming: stale acqid = %u, discarding.", acqid);
+			g_free(data_alloc);
+			if (in_auto)
+				smartscope_write_strobe(sdi, STR_FORCE_TRIGGER, TRUE);
+			return TRUE;
+		}
+		if (acqid == (uint8_t)devc->stale_acqid) {
+			/* Still the same stale acquisition — discard and re-trigger. */
+			g_free(data_alloc);
+			if (in_auto)
+				smartscope_write_strobe(sdi, STR_FORCE_TRIGGER, TRUE);
+			return TRUE;
+		}
+		/* A new acquisition id — we are now locked onto fresh data. */
+		devc->acq_primed = TRUE;
+		devc->cur_acqid = acqid;
+		sr_dbg("Primed on fresh acqid = %u.", acqid);
+	}
+
+	/*
+	 * --- Read acquisition settings from header register snapshot ---
+	 *
+	 * All packet types carry the same 30-byte register snapshot at header
+	 * offset HDR_REG_OFFSET (15).
+	 */
+	uint8_t h_divmul    = header[HDR_REG_OFFSET + 8];  /* DIVIDER_MULTIPLIER */
+	uint8_t h_cha_off   = header[HDR_REG_OFFSET + 6];  /* CHA_YOFFSET_VOLTAGE */
+	uint8_t h_chb_off   = header[HDR_REG_OFFSET + 7];  /* CHB_YOFFSET_VOLTAGE */
+	uint8_t h_input_dec = header[HDR_REG_OFFSET + 9];  /* INPUT_DECIMATION */
+	uint8_t h_acq_depth = header[HDR_REG_OFFSET + 21]; /* ACQUISITION_DEPTH */
+
+	int div_idx_a  = (h_divmul >> 0) & 0x3;
+	int mul_idx_a  = (h_divmul >> 2) & 0x3;
+	int div_idx_b  = (h_divmul >> 4) & 0x3;
+	int mul_idx_b  = (h_divmul >> 6) & 0x3;
+
+	div_idx_a = MIN(div_idx_a, N_DIVIDERS - 1);
+	mul_idx_a = MIN(mul_idx_a, N_MULTIPLIERS - 1);
+	div_idx_b = MIN(div_idx_b, N_DIVIDERS - 1);
+	mul_idx_b = MIN(mul_idx_b, N_MULTIPLIERS - 1);
+
+	const float *coeff_a = devc->cal_coeff[0][div_idx_a][mul_idx_a];
+	const float *coeff_b = devc->cal_coeff[1][div_idx_b][mul_idx_b];
+
+	/* Check if logic analyser is enabled (header strobe byte at offset 45) */
+	uint8_t strobe_snap = header[45];
+	gboolean la_en = !!(strobe_snap & 0x01); /* bit 0 = LA_ENABLE */
+	gboolean la_ch = !!(strobe_snap & 0x10); /* bit 4 = LA_CHANNEL (0=ChA, 1=ChB) */
+
+	/*
+	 * Skip overview packets — downsampled 2048-sample summary, not
+	 * additional time-domain data.  Consuming without sending avoids
+	 * voltage discontinuity at acquisition boundaries.
+	 */
+	if (is_overview) {
+		g_free(data_alloc);
+		/* Edge case: overview-only (LAST_ACQ on overview) — finish + re-arm. */
+		if (flags & HDR_FLAG_IS_LAST_ACQ) {
+			sr_dbg("LAST_ACQ on overview packet.");
+			smartscope_complete_or_retry(sdi, h_input_dec, h_cha_off,
+					h_chb_off, coeff_a, coeff_b, la_en, la_ch,
+					in_single, in_auto);
+		}
+		return TRUE;
+	}
+
+	if (is_viewport) {
+		if (devc->roll_mode) {
+			/*
+			 * Roll/continuous mode (VIEW_SEND_PARTIAL=TRUE): each
+			 * viewport frame is a complete, independent unit of
+			 * data — send it directly, exactly like the original
+			 * (pre full-acquisition) implementation.  There is no
+			 * reassembly step and no LAST_ACQ-based completion;
+			 * just keep streaming frames until the session stops.
+			 */
+			uint8_t h_view_dec = header[HDR_REG_OFFSET + 22];
+			uint64_t viewport_samplerate =
+				100000000ULL >> (h_input_dec + h_view_dec);
+			smartscope_send_viewport_data(sdi, n_samples, data_buf,
+					h_cha_off, h_chb_off, coeff_a, coeff_b,
+					la_en, la_ch, viewport_samplerate);
+			g_free(data_alloc);
+			devc->samples_sent += n_samples;
+
+			/*
+			 * Post-frame re-arm: AUTO mode re-forces a trigger to
+			 * keep frames flowing continuously (roll_mode always
+			 * forces AUTO — see dev_acquisition_start()).
+			 */
+			if (in_auto)
+				smartscope_write_strobe(sdi, STR_FORCE_TRIGGER, TRUE);
+			return TRUE;
+		}
+
+		/*
+		 * Bounded capture: viewport is redundant when full-acq chunks
+		 * are available (VIEW_SEND_PARTIAL=FALSE gets us the complete
+		 * capture at full rate via full-acq chunks instead).
+		 */
+		sr_dbg("Skipping viewport packet (flags=0x%02x, n=%d).",
+		       flags, n_samples);
+		g_free(data_alloc);
+		/*
+		 * The FPGA sets LAST_ACQ on the trailing viewport packet —
+		 * this is the normal end-of-acquisition signal.  Send the
+		 * reassembled full-acq buffer now, then re-arm.
+		 */
+		if (flags & HDR_FLAG_IS_LAST_ACQ) {
+			smartscope_complete_or_retry(sdi, h_input_dec, h_cha_off,
+					h_chb_off, coeff_a, coeff_b, la_en, la_ch,
+					in_single, in_auto);
+		}
+		return TRUE;
+	}
+
+	/*
+	 * --- Full-acquisition chunk processing ---
+	 *
+	 * The FPGA delivers the full capture buffer in FETCH_SIZE_MAX-sized
+	 * chunks (up to 2048 interleaved samples each).  Each chunk carries a
+	 * uint16 LE offset field at header bytes 6-7 indicating which chunk
+	 * index this is (offset * chunk_n_samples = position in total buffer).
+	 *
+	 * Reassembly strategy: we allocate a contiguous buffer sized to hold
+	 * all post-trigger samples, then place each chunk's trimmed data at
+	 * the correct position using the offset field.
+	 */
+	if (!is_full_acq) {
+		/* Unknown packet type — skip. */
+		sr_warn("Unknown packet type (flags=0x%02x), skipping.", flags);
+		g_free(data_alloc);
+		return TRUE;
+	}
+
+	uint16_t chunk_offset = (uint16_t)(header[6] |
+				((uint16_t)header[7] << 8));
+	uint32_t holdoff_raw =
+		(uint32_t)header[HDR_REG_OFFSET + 2]        |
+		((uint32_t)header[HDR_REG_OFFSET + 3] << 8)  |
+		((uint32_t)header[HDR_REG_OFFSET + 4] << 16) |
+		((uint32_t)header[HDR_REG_OFFSET + 5] << 24);
+	uint8_t trig_mode = header[HDR_REG_OFFSET + 1] & 0x03;
+
+	/*
+	 * FPGA pipeline latency between trigger and acquisition
+	 * stop — subtracted from the register value to recover
+	 * the true post-trigger sample count.
+	 */
+	int trig_delay;
+	if (trig_mode == 3) /* digital trigger */
+		trig_delay = 4 >> h_input_dec;
+	else if (h_input_dec == 0)
+		trig_delay = 7;
+	else if (h_input_dec == 1)
+		trig_delay = 4;
+	else if (h_input_dec == 2)
+		trig_delay = 2;
+	else
+		trig_delay = 1;
+
+	int64_t holdoff = (int64_t)holdoff_raw - trig_delay;
+	if (holdoff < 0)
+		holdoff = 0;
+	uint32_t total_acq = 2048U << h_acq_depth;
+	int64_t pre_trig = (int64_t)total_acq - holdoff;
+	if (pre_trig < 0)
+		pre_trig = 0;
+	if (pre_trig > (int64_t)total_acq)
+		pre_trig = total_acq;
+
+	sr_dbg("Full-acq chunk %u: n=%d pre_trig=%" PRId64
+	       " holdoff=%" PRId64 " total=%u flags=0x%02x",
+	       chunk_offset, n_samples, pre_trig,
+	       holdoff, total_acq, flags);
+
+	/*
+	 * Allocate reassembly buffer on first chunk of a new acquisition.
+	 * The buffer holds all post-trigger interleaved samples.
+	 */
+	if (!devc->acq_buf_active) {
+		uint32_t post_trig = total_acq - (uint32_t)pre_trig;
+		uint8_t *buf = g_try_malloc(post_trig * 2); /* 2 bytes per sample */
+		if (!buf) {
+			sr_err("Failed to allocate reassembly buffer (%u samples).",
+			       post_trig);
+			g_free(data_alloc);
+			return TRUE;
+		}
+		memset(buf, 0x80, post_trig * 2); /* pre-fill midscale */
+		devc->acq_buf = buf;
+		devc->acq_buf_samples = post_trig;
+		devc->acq_buf_write_pos = 0;
+		devc->acq_buf_pre_trig = (uint32_t)pre_trig;
+		devc->acq_buf_active = TRUE;
+		sr_dbg("Allocated reassembly buffer: %u post-trigger samples.",
+			post_trig);
+	}
+
+	/*
+	 * Place this chunk's data into the reassembly buffer.
+	 *
+	 * chunk_offset tells us where in the total capture this chunk sits.
+	 * We need to find where it maps in the post-trigger buffer.
+	 *
+	 * total chunk position: chunk_offset * chunk_samples
+	 * If that position + chunk_samples <= pre_trig: entire chunk is
+	 *   pre-trigger — skip.
+	 * If that position < pre_trig: trim leading pre-trigger samples.
+	 * Otherwise: place at (chunk_position - pre_trig) in reassembly buffer.
+	 */
+	uint32_t chunk_pos = (uint32_t)chunk_offset * (uint32_t)n_samples;
+	uint32_t src_start = 0; /* first sample index within chunk to use */
+
+	if (chunk_pos + (uint32_t)n_samples <= (uint32_t)pre_trig) {
+		/* Entirely pre-trigger — skip. */
+		sr_dbg("Skipping pre-trigger chunk %u.", chunk_offset);
+		g_free(data_alloc);
+		goto check_last_acq;
+	}
+
+	if (chunk_pos < (uint32_t)pre_trig) {
+		/* Straddles boundary — trim leading pre-trigger samples. */
+		src_start = (uint32_t)pre_trig - chunk_pos;
+		sr_dbg("Trimming %u pre-trigger samples from chunk %u.",
+			src_start, chunk_offset);
+	}
+
+	int usable = n_samples - (int)src_start;
+	uint32_t dst_pos = chunk_pos + src_start - (uint32_t)pre_trig;
+
+	/* Clamp to buffer bounds */
+	if (dst_pos + (uint32_t)usable > devc->acq_buf_samples)
+		usable = (int)(devc->acq_buf_samples - dst_pos);
+
+	if (usable > 0) {
+		memcpy(devc->acq_buf + dst_pos * 2,
+		       data_buf + src_start * 2,
+		       (size_t)usable * 2);
+		if (dst_pos + (uint32_t)usable > devc->acq_buf_write_pos)
+			devc->acq_buf_write_pos = dst_pos + (uint32_t)usable;
+		sr_dbg("Placed %d samples at buf[%u] from chunk %u.",
+		       usable, dst_pos, chunk_offset);
+	}
+
+	g_free(data_alloc);
+
+	/*
+	 * The reassembly buffer is now completely filled — treat this as
+	 * completion even without an explicit LAST_ACQ flag.
+	 *
+	 * In practice LAST_ACQ is normally signalled on the trailing
+	 * viewport packet, but that packet can arrive late enough (past our
+	 * ~200ms header-read timeout) that the FPGA reports TIMED_OUT
+	 * first.  Our TIMED_OUT handler re-issues ACQ_START, which aborts
+	 * the still-in-flight acquisition and starts a fresh one — losing
+	 * the fully-collected data we already have.  Since all requested
+	 * samples are already in hand at this point, there is nothing to
+	 * gain by waiting for the trailing viewport/LAST_ACQ; finish now.
+	 */
+	if (devc->acq_buf_active &&
+	    devc->acq_buf_write_pos >= devc->acq_buf_samples) {
+		sr_dbg("Reassembly buffer full (%u/%u) — finishing without "
+		       "waiting for LAST_ACQ.",
+		       devc->acq_buf_write_pos, devc->acq_buf_samples);
+		smartscope_complete_or_retry(sdi, h_input_dec, h_cha_off, h_chb_off,
+				coeff_a, coeff_b, la_en, la_ch, in_single, in_auto);
+		return TRUE;
+	}
+
+check_last_acq:
+	/*
+	 * LAST_ACQ can also be set here if a full-acq chunk happens to be
+	 * the final packet.  Normally it arrives on the trailing viewport
+	 * packet instead (handled above), but cover this case too.
+	 */
+	if (!(flags & HDR_FLAG_IS_LAST_ACQ))
+		return TRUE;
+
+	smartscope_complete_or_retry(sdi, h_input_dec, h_cha_off, h_chb_off,
+			coeff_a, coeff_b, la_en, la_ch, in_single, in_auto);
 
 	return TRUE;
 }
